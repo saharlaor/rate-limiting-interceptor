@@ -1,0 +1,24 @@
+services:
+  backend:
+    build:
+      target: dev
+    volumes:
+      - ./backend/src:/app/src:ro
+
+  frontend:
+    build:
+      target: dev
+    environment:
+      API_PROXY_TARGET: http://backend:3000
+    volumes:
+      - ./frontend/src:/app/src:ro
+      - ./frontend/index.html:/app/index.html:ro
+    command: [npm, run, dev, --, --host, 0.0.0.0, --port, '8080', --strictPort]
+    healthcheck:
+      test:
+        [
+          CMD,
+          node,
+          -e,
+          'fetch("http://127.0.0.1:8080/").then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))',
+        ]

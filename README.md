@@ -5,7 +5,34 @@
 
 ## Local development
 
-This scaffold was verified with Node.js 26.12.1. From the repository root:
+Use Docker with the Compose plugin. From the repository root, create a local `.env` once:
+
+```sh
+(umask 077; set -C; printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env)
+```
+
+This generates a password without printing it or overwriting an existing `.env`. If `.env` already exists, add a `POSTGRES_PASSWORD` entry to it instead. Keep the same password when reusing an initialized PostgreSQL volume. The file is git-ignored.
+
+Then run:
+
+```sh
+docker compose -f compose.yaml -f compose.dev.yaml up --build --wait
+```
+
+Open `http://localhost:8080` for the React scaffold or `http://localhost:8080/api/` for the NestJS `Hello World!` response. Source edits under `backend/src/` and `frontend/src/` reload in development. Rebuild after changing dependencies or build configuration. Set `WEB_PORT` if port 8080 is occupied.
+
+To run the built React app behind NGINX instead, stop the development stack and start the base configuration:
+
+```sh
+docker compose -f compose.yaml -f compose.dev.yaml down
+docker compose up --build --wait
+```
+
+Both modes use one loopback-bound public port by default and mount named volumes for PostgreSQL and Redis. `docker compose down` keeps those volumes; `down --volumes` deletes the stored data. In deployment, the hosting platform terminates HTTPS and proxies to NGINX; the Compose demo itself serves HTTP. The current scaffold does not yet use either data store from NestJS or expose a Socket.IO endpoint.
+
+### Without Docker
+
+The scaffold was verified with Node.js 26.12.1. From the repository root:
 
 ```sh
 npm --prefix backend ci
