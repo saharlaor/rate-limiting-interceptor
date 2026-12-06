@@ -213,10 +213,18 @@ Use NGINX to serve the compiled React app and proxy `/api` and `/socket.io` to N
 
 Pin Node.js, PostgreSQL, Redis, and NGINX images by exact version tag and digest. Verify the selected images and compatibility when implementing Docker Compose and the Dockerfiles. Update the pins explicitly for security and dependency upgrades.
 
+The Dockerfiles and `compose.yaml` record the verified image pins: Node.js 26.12.1 (Bookworm slim), PostgreSQL 18.7 (Bookworm), Redis 8.12.1 (Alpine), and NGINX 1.30.8 (Alpine).
+
 ### Q8e. HTTPS termination — Accepted
 
 Terminate public HTTPS at the hosting platform or load balancer and forward traffic to NGINX over a private connection. The platform manages certificates; the local Compose demo uses HTTP on localhost and needs no domain or certificate. Configure forwarded scheme and trusted proxies so the deployed app handles `Secure` session cookies correctly.
 
-## Open decisions outside the quota contract
+## Testing
 
-- Select and verify the exact image versions and digests at implementation time.
+### Q9a. Frontend test layout — Accepted
+
+Use a hybrid layout: colocate Vitest unit, component, and feature tests with the code they cover in `frontend/src/`, using `*.spec.ts` and `*.spec.tsx`. Keep browser end-to-end tests separate in `frontend/e2e/`. Create that directory and set up Playwright when adding the first browser flow, not before. The existing `frontend/src/App.spec.tsx` remains a colocated smoke test.
+
+### Q9b. Backend test layout — Accepted
+
+Use a hybrid layout: colocate fast Vitest unit tests in `backend/src/` as `*.spec.ts` and run them with `npm test` without Docker. Keep HTTP end-to-end tests under `backend/test/` as `*.e2e-spec.ts`, using Supertest and `npm run test:e2e`. Put real-store integration tests under `backend/test/integration/` with isolated PostgreSQL and Redis dependencies via Compose. Add that directory and `npm run test:integration` with the first real-store suite. Keep the shared-quota test across two API instances in the HTTP suite. Leave the existing scaffold tests in place.
