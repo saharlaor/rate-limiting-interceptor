@@ -36,6 +36,7 @@ class SessionHttpModule {}
     TypeOrmModule.forFeature([Account, Session]),
   ],
   controllers: [IdentityController],
+  exports: [SessionHttpModule, AdminPolicy],
   providers: [
     IdentityService,
     SessionAuth,

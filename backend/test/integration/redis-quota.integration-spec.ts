@@ -5,6 +5,10 @@ import {
   quotaKey,
 } from '../../src/rate-limit/admit-quota.script.js';
 import { RedisQuotaStore } from '../../src/rate-limit/redis-quota.store.js';
+import {
+  RESET_QUOTA_SCRIPT,
+  resetReceiptKey,
+} from '../../src/rate-limit/reset-quota.script.js';
 import { quotaTestRedisUrl } from '../fixtures/quota-test-redis.js';
 
 const hour = 3_600_000;
@@ -12,6 +16,8 @@ const hour = 3_600_000;
 describe('Redis quota admission', () => {
   const stores = [new RedisQuotaStore(), new RedisQuotaStore()];
   const accounts = [randomUUID(), randomUUID(), randomUUID()];
+  const resetAccounts = Array.from({ length: 3 }, () => randomUUID());
+  const resetOperations = Array.from({ length: 4 }, () => randomUUID());
   let redis: RedisClientType;
 
   beforeAll(async () => {
@@ -28,7 +34,11 @@ describe('Redis quota admission', () => {
   afterAll(async () => {
     for (const store of stores) store.onModuleDestroy();
     try {
-      if (redis?.isReady) await redis.del(accounts.map(quotaKey));
+      if (redis?.isReady)
+        await redis.del([
+          ...[...accounts, ...resetAccounts].map(quotaKey),
+          ...resetOperations.map(resetReceiptKey),
+        ]);
     } finally {
       if (redis?.isOpen) redis.destroy();
       vi.unstubAllEnvs();
@@ -91,5 +101,64 @@ describe('Redis quota admission', () => {
     expect(await redis.pExpireTime(key)).toBe(boundary);
     expect(await evalAt(boundary)).toEqual([1, 0, boundary + hour, 0]);
     expect(await redis.pExpireTime(key)).toBe(boundary + hour);
+  });
+  it('resets charged usage only, preserves expiry, and deduplicates after later admission', async () => {
+    const [account, unused] = resetAccounts;
+    const [operation, noop] = resetOperations;
+    const windowEnd = await stores[0].currentWindowEnd();
+    await stores[0].admit(account);
+    await stores[1].admit(account);
+    expect(await redis.pExpireTime(quotaKey(account))).toBe(windowEnd);
+    expect(await stores[0].resetUsage(account, operation, windowEnd)).toBe(
+      'applied',
+    );
+    expect(await redis.get(quotaKey(account))).toBe(`${windowEnd}:0`);
+    expect(await redis.pExpireTime(quotaKey(account))).toBe(windowEnd);
+    expect(await stores[1].admit(account)).toEqual({
+      admitted: true,
+      remaining: 99,
+    });
+    expect(await stores[1].resetUsage(account, operation, windowEnd)).toBe(
+      'applied',
+    );
+    expect(await redis.get(quotaKey(account))).toBe(`${windowEnd}:1`);
+
+    expect(await stores[0].resetUsage(unused, noop, windowEnd)).toBe('applied');
+    expect(await redis.exists(quotaKey(unused))).toBe(0);
+    expect(await redis.pTTL(resetReceiptKey(noop))).toBeGreaterThan(hour);
+  });
+
+  it('checks original receipts across the boundary and records a proven late attempt', async () => {
+    const account = resetAccounts[2];
+    const [original, overdue] = resetOperations.slice(2);
+    const boundary = (await stores[0].currentWindowEnd()) + hour;
+    const key = quotaKey(account);
+    const evalAt = (
+      ms: number,
+      operation: string,
+      command: 'apply' | 'inspect',
+    ) =>
+      redis.eval(
+        RESET_QUOTA_SCRIPT.replace("redis.call('TIME')", '{ARGV[4], ARGV[5]}'),
+        {
+          keys: [key, resetReceiptKey(operation)],
+          arguments: [
+            account,
+            String(boundary),
+            command,
+            String(Math.floor(ms / 1000)),
+            String((ms % 1000) * 1000),
+          ],
+        },
+      );
+    await redis.set(key, `${boundary}:34`, { PXAT: boundary });
+    expect(await evalAt(boundary - 1, original, 'apply')).toBe('applied');
+    await redis.set(key, `${boundary + hour}:12`, { PXAT: boundary + hour });
+    expect(await evalAt(boundary, original, 'inspect')).toBe('applied');
+    expect(await evalAt(boundary, original, 'apply')).toBe('applied');
+    expect(await evalAt(boundary, overdue, 'inspect')).toBeNull();
+    expect(await evalAt(boundary, overdue, 'apply')).toBe('expired');
+    expect(await evalAt(boundary, overdue, 'inspect')).toBe('expired');
+    expect(await redis.get(key)).toBe(`${boundary + hour}:12`);
   });
 });

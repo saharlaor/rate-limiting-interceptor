@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { AdminOperationStore } from '../../src/admin/admin-operation.store.js';
 import { QUOTA_STORE } from '../../src/rate-limit/quota-store.js';
 import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -150,5 +152,58 @@ describe('PostgreSQL identity', () => {
       (await signIn()).get('Set-Cookie')?.[0]?.split(';')[0] ?? '';
     await sessions.update({ userId: account.id }, { expiresAt: new Date(0) });
     await second.get('/auth/me').set('Cookie', expiredCookie).expect(401);
+  });
+  it('keeps one immutable intent and records an outcome once under concurrent writes', async () => {
+    const accounts = database.getRepository(Account);
+    const actor = await accounts.findOneByOrFail({ role: 'admin' });
+    const target = await accounts.findOneByOrFail({
+      email: 'user1@example.test',
+    });
+    const windowEnd = new Date('2026-12-07T01:00:00.000Z');
+    const intent = {
+      actorId: actor.id,
+      targetId: target.id,
+      operationId: randomUUID(),
+      windowEnd: windowEnd.toISOString(),
+    };
+    const audit = new AdminOperationStore(database);
+    try {
+      const winners = (
+        await Promise.all(Array.from({ length: 8 }, () => audit.insert(intent)))
+      ).filter(Boolean);
+      expect(winners).toHaveLength(1);
+      expect(winners[0]).toMatchObject({
+        ...intent,
+        outcome: 'pending',
+        windowEnd,
+      });
+      expect(await audit.insert({ ...intent, targetId: actor.id })).toBeNull();
+      await expect(
+        audit.insert({
+          ...intent,
+          operationId: randomUUID(),
+          windowEnd: '2026-12-07T01:01:00.000Z',
+        }),
+      ).rejects.toMatchObject({ constraint: 'admin_operations_window_hour' });
+      const resolved = await Promise.all([
+        audit.resolve(intent.operationId, 'applied'),
+        audit.resolve(intent.operationId, 'applied'),
+      ]);
+      expect(resolved[0]).toEqual(resolved[1]);
+      expect(resolved[0]).toMatchObject({
+        ...intent,
+        outcome: 'applied',
+        windowEnd,
+      });
+      await expect(
+        audit.resolve(intent.operationId, 'expired'),
+      ).rejects.toThrow();
+      expect(await audit.find(intent.operationId)).toEqual(resolved[0]);
+    } finally {
+      await database.query(
+        'DELETE FROM admin_operations WHERE operation_id = $1',
+        [intent.operationId],
+      );
+    }
   });
 });

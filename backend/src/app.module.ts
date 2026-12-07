@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { AdminOperationsModule } from './admin/admin-operations.module.js';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { databaseOptions } from './database/database.options.js';
@@ -13,6 +14,7 @@ import { RateLimitModule } from './rate-limit/rate-limit.module.js';
     TypeOrmModule.forRootAsync({ useFactory: databaseOptions }),
     IdentityModule,
     RateLimitModule,
+    AdminOperationsModule,
   ],
   controllers: [AppController, ReadinessController],
   providers: [AppService, IdentityReadinessService],

@@ -2,6 +2,7 @@ import type { PostgresConnectionOptions } from 'typeorm/driver/postgres/Postgres
 import { Account } from '../identity/account.entity.js';
 import { Session } from '../identity/session.entity.js';
 import { CreateIdentity1796515200000 } from './migrations/1796515200000-create-identity.js';
+import { CreateAdminOperations1796601600000 } from './migrations/1796601600000-create-admin-operations.js';
 
 export function databaseOptions(): PostgresConnectionOptions {
   return {
@@ -12,7 +13,10 @@ export function databaseOptions(): PostgresConnectionOptions {
     username: process.env.POSTGRES_USER ?? 'rate_limiter',
     password: process.env.POSTGRES_PASSWORD ?? '',
     entities: [Account, Session],
-    migrations: [CreateIdentity1796515200000],
+    migrations: [
+      CreateIdentity1796515200000,
+      CreateAdminOperations1796601600000,
+    ],
     synchronize: false,
     migrationsRun: false,
     installExtensions: false,

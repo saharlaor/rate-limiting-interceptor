@@ -5,6 +5,7 @@ import { RateLimitInterceptor } from './rate-limit.interceptor.js';
 import { RedisQuotaStore } from './redis-quota.store.js';
 
 @Module({
+  exports: [QUOTA_STORE],
   providers: [
     { provide: QUOTA_STORE, useClass: RedisQuotaStore },
     { provide: APP_INTERCEPTOR, useClass: RateLimitInterceptor },

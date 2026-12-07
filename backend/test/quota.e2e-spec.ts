@@ -1,3 +1,6 @@
+import { AdminOperationStore } from '../src/admin/admin-operation.store.js';
+import { RedisQuotaStore } from '../src/rate-limit/redis-quota.store.js';
+import { resetReceiptKey } from '../src/rate-limit/reset-quota.script.js';
 import { PasswordHasher } from '@nestjs/authentication';
 import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -16,10 +19,11 @@ import { quotaTestRedisUrl } from './fixtures/quota-test-redis.js';
 
 describe('Shared account quota over HTTP', () => {
   const password = 'quota fixture password';
-  const accounts = Array.from({ length: 2 }, () => {
+  const accounts = (['user', 'user', 'admin', 'user'] as const).map((role) => {
     const id = randomUUID();
-    return { id, email: `${id}@example.test`, role: 'user' as const };
+    return { id, email: `${id}@example.test`, role };
   });
+  const resetIds = [randomUUID(), randomUUID(), randomUUID()];
   const apps: INestApplication<App>[] = [];
   let database: DataSource;
   let redis: RedisClientType;
@@ -66,6 +70,10 @@ describe('Shared account quota over HTTP', () => {
       await Promise.all(apps.map((app) => app.close()));
       if (database?.isInitialized) {
         try {
+          await database.query(
+            'DELETE FROM admin_operations WHERE operation_id = ANY($1::uuid[])',
+            [resetIds],
+          );
           await database
             .getRepository(Account)
             .delete(accounts.map(({ id }) => id));
@@ -74,7 +82,10 @@ describe('Shared account quota over HTTP', () => {
         }
       }
       if (redis?.isReady)
-        await redis.del(accounts.map(({ id }) => quotaKey(id)));
+        await redis.del([
+          ...accounts.map(({ id }) => quotaKey(id)),
+          ...resetIds.map(resetReceiptKey),
+        ]);
     } finally {
       if (redis?.isOpen) redis.destroy();
       vi.restoreAllMocks();
@@ -159,5 +170,116 @@ describe('Shared account quota over HTTP', () => {
       .expect(200, { userId: second.id })
       .expect('x-count', '99');
     expect(handler).toHaveBeenCalledTimes(101);
+  });
+  it('reconciles an unrecorded live reset across apps without clearing later charges', async () => {
+    const [target, , admin, freshTarget] = accounts;
+    const [operationId, lostReceiptOperationId, concurrentOperationId] =
+      resetIds;
+    const [first, second] = [await createApp(), await createApp()];
+    const signIn = async (email: string) => {
+      const response = await first
+        .post('/auth/sign-in')
+        .send({ email, password })
+        .expect(200);
+      return response.get('Set-Cookie')![0].split(';')[0];
+    };
+    const adminCookie = await signIn(admin.email);
+    const userCookie = await signIn(target.email);
+    const [firstApp] = apps.slice(-2);
+    const audit = firstApp.get(AdminOperationStore);
+    const redisStore = firstApp.get<RedisQuotaStore>(QUOTA_STORE);
+    const [seconds] = await redis.sendCommand<string[]>(['TIME']);
+    expect(3600 - (Number(seconds) % 3600)).toBeGreaterThan(30);
+    const windowEnd = await redisStore.currentWindowEnd();
+    const windowIntent = new Date(windowEnd).toISOString();
+    await first
+      .get('/admin/quota-window')
+      .set('Cookie', adminCookie)
+      .expect(200, { windowEnd: windowIntent });
+    await redis.set(quotaKey(target.id), `${windowEnd}:34`, {
+      PXAT: windowEnd,
+    });
+    const reset = (
+      server: typeof first,
+      id = operationId,
+      account = target.id,
+    ) =>
+      server
+        .post(`/admin/accounts/${account}/reset-usage`)
+        .set('Cookie', adminCookie)
+        .send({ operationId: id, windowEnd: windowIntent });
+
+    const record = vi
+      .spyOn(audit, 'resolve')
+      .mockRejectedValue(new Error('simulated SQL error'));
+    try {
+      await reset(first).expect(202);
+      expect(record).toHaveBeenCalledTimes(3);
+      await first
+        .get(`/admin/operations/${operationId}`)
+        .set('Cookie', adminCookie)
+        .expect(200)
+        .expect(({ body }) => expect(body.outcome).toBe('pending'));
+    } finally {
+      record.mockRestore();
+    }
+    await second
+      .get('/limited')
+      .set('Cookie', userCookie)
+      .expect(200)
+      .expect('x-count', '99');
+    for (const server of [second, first]) {
+      await reset(server)
+        .expect(200)
+        .expect(({ body }) => {
+          expect(body).toMatchObject({
+            operationId,
+            actorId: admin.id,
+            targetId: target.id,
+            outcome: 'applied',
+            windowEnd: new Date(windowEnd).toISOString(),
+          });
+        });
+    }
+    await reset(second, operationId, freshTarget.id).expect(409);
+    expect(await redis.get(quotaKey(target.id))).toBe(`${windowEnd}:1`);
+    expect(await redis.pExpireTime(quotaKey(target.id))).toBe(windowEnd);
+
+    const failRecord = vi
+      .spyOn(audit, 'resolve')
+      .mockRejectedValue(new Error('simulated SQL error'));
+    try {
+      await reset(first, lostReceiptOperationId).expect(202);
+    } finally {
+      failRecord.mockRestore();
+    }
+    await redis.del(resetReceiptKey(lostReceiptOperationId));
+    await second
+      .get('/limited')
+      .set('Cookie', userCookie)
+      .expect(200)
+      .expect('x-count', '99');
+    await reset(second, lostReceiptOperationId).expect(202);
+    expect(await redis.get(quotaKey(target.id))).toBe(`${windowEnd}:1`);
+
+    const freshQuotaKey = quotaKey(freshTarget.id);
+    expect(await redis.exists(freshQuotaKey)).toBe(0);
+    const [concurrentFirst, concurrentSecond] = await Promise.all([
+      reset(first, concurrentOperationId, freshTarget.id),
+      reset(second, concurrentOperationId, freshTarget.id),
+    ]);
+    const results = [concurrentFirst, concurrentSecond];
+    expect(results.some(({ status }) => status === 200)).toBe(true);
+    for (const result of results) {
+      expect([200, 202]).toContain(result.status);
+      expect(result.body).toMatchObject({
+        operationId: concurrentOperationId,
+        actorId: admin.id,
+        targetId: freshTarget.id,
+        windowEnd: new Date(windowEnd).toISOString(),
+      });
+    }
+    await reset(second, concurrentOperationId, freshTarget.id).expect(200);
+    expect(await redis.exists(freshQuotaKey)).toBe(0);
   });
 });

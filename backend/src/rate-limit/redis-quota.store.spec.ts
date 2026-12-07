@@ -131,4 +131,21 @@ describe('RedisQuotaStore', () => {
     expect(client.eval).toHaveBeenCalledTimes(1);
     expect(client.destroy).toHaveBeenCalledTimes(1);
   });
+  it('distinguishes a reset that could not be dispatched from an ambiguous command failure', async () => {
+    client.connect.mockRejectedValueOnce(new Error('connection refused'));
+    await expect(
+      store.resetUsage('account', 'operation', 3_600_000),
+    ).resolves.toBe('not_applied');
+    expect(client.eval).not.toHaveBeenCalled();
+
+    const availableStore = new RedisQuotaStore();
+    try {
+      client.eval.mockRejectedValueOnce(new Error('connection lost'));
+      await expect(
+        availableStore.resetUsage('account', 'operation', 3_600_000),
+      ).rejects.toThrow('connection lost');
+    } finally {
+      availableStore.onModuleDestroy();
+    }
+  });
 });

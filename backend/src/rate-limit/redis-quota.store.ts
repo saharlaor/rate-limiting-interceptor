@@ -6,6 +6,11 @@ import {
   quotaKey,
 } from './admit-quota.script.js';
 import type { QuotaDecision, QuotaStore } from './quota-store.js';
+import {
+  CURRENT_QUOTA_WINDOW_SCRIPT,
+  RESET_QUOTA_SCRIPT,
+  resetReceiptKey,
+} from './reset-quota.script.js';
 
 const DEADLINE_MS = 500;
 const RECONNECT_COOLDOWN_MS = 1000;
@@ -21,6 +26,87 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
   private closed = false;
 
   async admit(accountId: string): Promise<QuotaDecision> {
+    return this.parseDecision(
+      await this.evaluate(
+        ADMIT_QUOTA_SCRIPT,
+        [quotaKey(accountId)],
+        [String(DEFAULT_HOURLY_QUOTA)],
+      ),
+    );
+  }
+
+  async currentWindowEnd(): Promise<number> {
+    const reply = await this.evaluate(CURRENT_QUOTA_WINDOW_SCRIPT, [], []);
+    if (
+      typeof reply !== 'number' ||
+      !Number.isSafeInteger(reply) ||
+      reply <= 0 ||
+      reply > 8.64e15 ||
+      reply % 3_600_000 !== 0
+    ) {
+      throw new Error('Invalid quota Redis window');
+    }
+    return reply;
+  }
+
+  async resetUsage(accountId: string, operationId: string, windowEnd: number) {
+    let dispatched = false;
+    try {
+      const reply = await this.evaluateReset(
+        accountId,
+        operationId,
+        windowEnd,
+        'apply',
+        () => {
+          dispatched = true;
+        },
+      );
+      if (reply === 'applied' || reply === 'expired') return reply;
+      throw new Error('Invalid quota reset reply');
+    } catch (error) {
+      // Only a failure before hand-off to node-redis proves non-application.
+      if (!dispatched) return 'not_applied' as const;
+      throw error;
+    }
+  }
+
+  async resetReceipt(
+    accountId: string,
+    operationId: string,
+    windowEnd: number,
+  ) {
+    const reply = await this.evaluateReset(
+      accountId,
+      operationId,
+      windowEnd,
+      'inspect',
+    );
+    if (reply === 'applied' || reply === 'expired' || reply === null)
+      return reply;
+    throw new Error('Invalid quota reset receipt reply');
+  }
+
+  private evaluateReset(
+    accountId: string,
+    operationId: string,
+    windowEnd: number,
+    mode: 'apply' | 'inspect',
+    onDispatch?: () => void,
+  ) {
+    return this.evaluate(
+      RESET_QUOTA_SCRIPT,
+      [quotaKey(accountId), resetReceiptKey(operationId)],
+      [accountId, String(windowEnd), mode],
+      onDispatch,
+    );
+  }
+
+  private async evaluate(
+    script: string,
+    keys: string[],
+    args: string[],
+    onDispatch?: () => void,
+  ): Promise<unknown> {
     if (this.closed || performance.now() < this.retryAfter) {
       throw new Error('Quota Redis is unavailable');
     }
@@ -28,14 +114,12 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
     const connection = this.connection ?? this.startConnection();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const result = await Promise.race([
+      return await Promise.race([
         connection.ready.then((client) => {
           if (connection !== this.connection)
             throw new Error('Quota Redis connection closed');
-          return client.eval(ADMIT_QUOTA_SCRIPT, {
-            keys: [quotaKey(accountId)],
-            arguments: [String(DEFAULT_HOURLY_QUOTA)],
-          });
+          onDispatch?.();
+          return client.eval(script, { keys, arguments: args });
         }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
@@ -44,7 +128,6 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
           }, DEADLINE_MS);
         }),
       ]);
-      return this.parseDecision(result);
     } finally {
       clearTimeout(timer);
     }
