@@ -1,0 +1,47 @@
+.page {
+  display: grid;
+  min-height: 100dvh;
+  place-items: center;
+  padding: clamp(1rem, 5vw, 3rem);
+  background: var(--mantine-color-default-hover);
+}
+
+.panel {
+  --auth-button-bg: var(--mantine-color-blue-8);
+  --auth-button-hover: var(--mantine-color-blue-9);
+  --auth-button-text: var(--mantine-color-white);
+  --auth-role-text: var(--mantine-color-gray-7);
+  --auth-focus: var(--mantine-color-blue-8);
+
+  width: min(100%, 26rem);
+  padding: clamp(1rem, 5vw, 2rem);
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: var(--mantine-radius-md);
+  background: var(--mantine-color-body);
+}
+
+:global([data-mantine-color-scheme='dark']) .panel {
+  --auth-button-bg: var(--mantine-color-blue-4);
+  --auth-button-hover: var(--mantine-color-blue-3);
+  --auth-button-text: var(--mantine-color-black);
+  --auth-role-text: var(--mantine-color-dark-1);
+  --auth-focus: var(--mantine-color-blue-2);
+}
+
+.input {
+  --input-bd: var(--mantine-color-gray-6);
+  --input-bd-focus: var(--auth-focus);
+}
+
+.panel :is(.button, .input):focus-visible {
+  outline: 2px solid var(--auth-focus);
+  outline-offset: 2px;
+}
+
+.account {
+  overflow-wrap: anywhere;
+}
+
+.role {
+  color: var(--auth-role-text);
+}

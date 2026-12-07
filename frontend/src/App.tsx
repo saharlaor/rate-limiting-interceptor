@@ -1,9 +1,10 @@
 import { MantineProvider } from '@mantine/core';
+import { AuthScreen } from './features/auth/AuthScreen';
 
 export function App() {
   return (
     <MantineProvider>
-      <main aria-label="Rate limiting dashboard" />
+      <AuthScreen />
     </MantineProvider>
   );
 }
