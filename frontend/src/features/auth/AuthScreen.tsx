@@ -2,6 +2,7 @@ import { Alert, Button, Stack, Text, TextInput, Title } from '@mantine/core';
 import type { ButtonProps } from '@mantine/core';
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { AdminQuota } from '../admin/AdminQuota';
 import { AuthError, getSession, signIn, signOut } from './auth-api';
 import type { Account } from './auth-api';
 import styles from './AuthScreen.module.scss';
@@ -96,12 +97,20 @@ export function AuthScreen() {
   }
 
   const signedIn = session.status === 'signed-in';
+  const admin = signedIn && session.account.role === 'admin';
 
   return (
     <main className={styles.page}>
-      <Stack className={styles.panel} gap="lg">
+      <Stack
+        className={admin ? styles.panel + ' ' + styles.admin : styles.panel}
+        gap="lg"
+      >
         <Title order={1} size="h2" ref={heading} tabIndex={-1}>
-          {signedIn ? 'Signed in' : 'Sign in to Rate Limiting'}
+          {admin
+            ? 'Quota administration'
+            : signedIn
+              ? 'Signed in'
+              : 'Sign in to Rate Limiting'}
         </Title>
         {session.status === 'checking' && (
           <Text component="output">Checking your session…</Text>
@@ -183,6 +192,16 @@ export function AuthScreen() {
             >
               {busy ? 'Signing out…' : 'Sign out'}
             </Button>
+            {admin && !busy && (
+              <AdminQuota
+                key={session.account.id}
+                actorId={session.account.id}
+                onRefreshSession={() => {
+                  setSession({ status: 'checking' });
+                  setCheckAttempt((attempt) => attempt + 1);
+                }}
+              />
+            )}
           </>
         )}
       </Stack>

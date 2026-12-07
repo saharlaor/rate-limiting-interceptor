@@ -145,4 +145,37 @@ For the combined PostgreSQL and Redis integration suites and the two-app quota H
 
 ## Extending the frontend
 
-`frontend/src/main.tsx` owns the React entry point. `frontend/src/App.tsx` is the app shell and hosts the Mantine provider. As features are added, keep each feature's components, hooks, and tests together under `frontend/src/features/`. Add shared UI or transport modules once multiple features need them. No routes, API clients, or WebSocket connections are wired yet.
+`frontend/src/main.tsx` owns the React entry point. `frontend/src/App.tsx` is the app shell and hosts the Mantine provider. As features are added, keep each feature's components, hooks, and tests together under `frontend/src/features/`. Add shared UI or transport modules once multiple features need them. The auth and admin quota features use same-origin API clients.
+
+### Admin quota page
+
+In a disposable app environment with provisioned accounts, sign in through the
+browser as an admin. **Account quotas** shows the current UTC window and remaining
+quota for each account. Use **Next page** and **Previous page** to browse or
+**Refresh quotas** to fetch a new snapshot. The page also requests a new snapshot
+when the displayed window closes. The dashboard uses Redis's sampled time
+and subtracts elapsed request time, so a slow response can hide the previous
+window early. It checks up to three times with increasing delays before asking
+you to refresh manually. A regular account sees the regular signed-in screen.
+
+To exercise a reset, make a covered request as a test user, then refresh the
+admin view and choose **Reset usage** on that account. Verify the email and UTC
+window in the confirmation. After **Usage reset applied**, the page reloads the
+quota. If no covered requests have been admitted since the reset, the account
+shows 100 / 100 remaining in the same window.
+
+For a pending or unknown result, **Check status** reads the saved operation and
+**Retry same reset** submits the original operation ID, account and window so the
+API can reconcile it. The tab keeps one unresolved reset per signed-in admin in
+session storage across reloads. A five-second request timeout or a missing status
+keeps the record available for recovery. If the authenticated admin changes,
+the dashboard hides quotas and requires a session refresh. Record the displayed operation ID before closing
+the tab if manual reconciliation is needed. The server rejects attempts to apply
+that intent to a later quota window. See the [manual reconciliation procedure](backend/README.md#operator-reconciliation).
+
+The page reads `GET /api/admin/accounts` through the same-origin proxy. The
+endpoint is admin-only, requires the expected-admin header, and pages in ascending account ID order. It defaults to 20
+accounts, accepts a `limit` from 1 to 50, and accepts the previous page's
+`nextCursor` as `after`. Each page is one Redis quota snapshot with one UTC
+window end. The REST page covers snapshots and reset only. Other quota controls,
+request history, analytics, and live notifications are future work.

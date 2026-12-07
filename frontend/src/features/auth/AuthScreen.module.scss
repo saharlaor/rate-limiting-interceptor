@@ -45,3 +45,7 @@
 .role {
   color: var(--auth-role-text);
 }
+
+.admin {
+  width: min(100%, 64rem);
+}
