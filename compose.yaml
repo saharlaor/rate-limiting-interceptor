@@ -39,10 +39,15 @@ services:
     build:
       context: ./backend
       target: production
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: rate_limiter
+      POSTGRES_USER: rate_limiter
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or in your environment}
+      SESSION_ORIGIN: ${WEB_ORIGIN:-http://localhost:${WEB_PORT:-8080}}
+      SESSION_ALLOW_HTTP: ${SESSION_ALLOW_HTTP:-true}
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
     networks: [default, data]
     healthcheck:
@@ -51,11 +56,25 @@ services:
           CMD,
           node,
           -e,
-          'fetch("http://127.0.0.1:3000/").then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))',
+          'fetch("http://127.0.0.1:3000/ready").then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))',
         ]
       interval: 3s
       timeout: 3s
       retries: 20
+
+  db-tools:
+    profiles: [tools]
+    entrypoint: [npm, run]
+    command: []
+    build:
+      context: ./backend
+      target: production
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: rate_limiter
+      POSTGRES_USER: rate_limiter
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or in your environment}
+    networks: [data]
 
   frontend:
     build:

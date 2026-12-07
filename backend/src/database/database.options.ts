@@ -1,0 +1,21 @@
+import type { PostgresConnectionOptions } from 'typeorm/driver/postgres/PostgresConnectionOptions.js';
+import { Account } from '../identity/account.entity.js';
+import { Session } from '../identity/session.entity.js';
+import { CreateIdentity1796515200000 } from './migrations/1796515200000-create-identity.js';
+
+export function databaseOptions(): PostgresConnectionOptions {
+  return {
+    type: 'postgres',
+    host: process.env.POSTGRES_HOST ?? '127.0.0.1',
+    port: Number(process.env.POSTGRES_PORT ?? 5432),
+    database: process.env.POSTGRES_DB ?? 'rate_limiter',
+    username: process.env.POSTGRES_USER ?? 'rate_limiter',
+    password: process.env.POSTGRES_PASSWORD ?? '',
+    entities: [Account, Session],
+    migrations: [CreateIdentity1796515200000],
+    synchronize: false,
+    migrationsRun: false,
+    installExtensions: false,
+    uuidExtension: 'pgcrypto',
+  };
+}

@@ -228,3 +228,9 @@ Use a hybrid layout: colocate Vitest unit, component, and feature tests with the
 ### Q9b. Backend test layout — Accepted
 
 Use a hybrid layout: colocate fast Vitest unit tests in `backend/src/` as `*.spec.ts` and run them with `npm test` without Docker. Keep HTTP end-to-end tests under `backend/test/` as `*.e2e-spec.ts`, using Supertest and `npm run test:e2e`. Put real-store integration tests under `backend/test/integration/` with isolated PostgreSQL and Redis dependencies via Compose. Add that directory and `npm run test:integration` with the first real-store suite. Keep the shared-quota test across two API instances in the HTTP suite. Leave the existing scaffold tests in place.
+
+## Database migrations
+
+### Q10a. Migration SQL layout — Accepted
+
+Keep SQL inline in TypeORM migration classes for now. This keeps each migration self-contained and avoids a separate SQL asset-copy step for the compiled `db-tools` image. Reconsider standalone SQL files if a later migration becomes difficult to review inline.

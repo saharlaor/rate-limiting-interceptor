@@ -1,7 +1,7 @@
 # Rate Limiting Interceptor
 
-- `backend/` — NestJS API starter. The existing routes and tests are unchanged.
-- `frontend/` — React, TypeScript, Vite, and Mantine. The app shell is ready for the dashboard; no assignment features are implemented yet.
+- `backend/` — NestJS API with PostgreSQL accounts, password sign-in, and shared cookie sessions.
+- `frontend/` — React, TypeScript, Vite, and Mantine app shell.
 
 ## Local development
 
@@ -13,11 +13,15 @@ Use Docker with the Compose plugin. From the repository root, create a local `.e
 
 This generates a password without printing it or overwriting an existing `.env`. If `.env` already exists, add a `POSTGRES_PASSWORD` entry to it instead. Keep the same password when reusing an initialized PostgreSQL volume. The file is git-ignored.
 
-Then run:
+Initialize the schema explicitly, then start the development stack:
 
 ```sh
+docker compose up -d --wait postgres
+docker compose run --build --rm --no-deps db-tools db:migrate
 docker compose -f compose.yaml -f compose.dev.yaml up --build --wait
 ```
+
+The migration and demo seed commands use the dedicated production-build `db-tools` service. Run them with PostgreSQL healthy, either before or after starting the development stack. Schema synchronization and automatic migrations are disabled.
 
 Open `http://localhost:8080` for the React scaffold or `http://localhost:8080/api/` for the NestJS `Hello World!` response. Source edits under `backend/src/` and `frontend/src/` reload in development. Rebuild after changing dependencies or build configuration. Set `WEB_PORT` if port 8080 is occupied.
 
@@ -28,7 +32,40 @@ docker compose -f compose.yaml -f compose.dev.yaml down
 docker compose up --build --wait
 ```
 
-Both modes use one loopback-bound public port by default and mount named volumes for PostgreSQL and Redis. `docker compose down` keeps those volumes; `down --volumes` deletes the stored data. In deployment, the hosting platform terminates HTTPS and proxies to NGINX; the Compose demo itself serves HTTP. The current scaffold does not yet use either data store from NestJS or expose a Socket.IO endpoint.
+Both modes use one loopback-bound public port by default and mount named volumes for PostgreSQL and Redis. `docker compose down` keeps those volumes; `down --volumes` deletes the stored data. In deployment, the hosting platform terminates HTTPS and proxies to NGINX; the Compose demo itself serves HTTP. Identity uses PostgreSQL. Both Compose modes default to HTTP at `http://localhost:$WEB_PORT` (`8080` by default). Set `WEB_ORIGIN` to the exact browser origin if you use a different hostname. For HTTPS, set `WEB_ORIGIN=https://your-host` and `SESSION_ALLOW_HTTP=false`.
+
+### Optional demo accounts
+
+With PostgreSQL running and migrations applied, export `DEMO_ADMIN_PASSWORD`, `DEMO_USER1_PASSWORD`, and `DEMO_USER2_PASSWORD` using your shell or secret manager. Run the seed explicitly:
+
+```sh
+docker compose run --build --rm --no-deps \
+  -e DEMO_ADMIN_PASSWORD -e DEMO_USER1_PASSWORD -e DEMO_USER2_PASSWORD \
+  db-tools db:seed:demo
+```
+
+The accounts are `admin@example.test` (admin), `user1@example.test` (user), and `user2@example.test` (user). Each gets the password from the corresponding variable. Rerunning the seed preserves existing accounts, roles, and passwords.
+
+| Method and public path    | Behavior                                                                                                                                            |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/`               | Public liveness. Returns the starter response independently of database availability.                                                               |
+| `GET /api/ready`          | Public readiness. Returns 200 with `{"status":"ok"}` or 503 with `{"status":"unavailable"}`.                                                        |
+| `POST /api/auth/sign-in`  | Accepts JSON with `email` and `password`. Returns `id`, `email`, and `role` and sets an opaque HttpOnly cookie.                                     |
+| `POST /api/auth/sign-out` | Returns 204 after sign-out or when no session cookie was sent. If revocation cannot be confirmed, returns 503 and preserves the cookie for a retry. |
+| `GET /api/auth/me`        | Returns the current account.                                                                                                                        |
+| `GET /api/limited`        | Returns the authenticated `userId` for the future limiter route.                                                                                    |
+| `GET /api/admin/check`    | Returns the admin role after a server-side policy check.                                                                                            |
+
+Compose probes `GET /ready` directly on the backend. It tests PostgreSQL access to the identity tables and waits at most one second for the probe. Apply the migration before starting the stack so the backend can become healthy and Compose can start the frontend. PostgreSQL is required for API startup. Quota Redis is independent of identity readiness and startup.
+
+With the stack running, check liveness and readiness from the host:
+
+```sh
+curl -i "http://localhost:${WEB_PORT:-8080}/api/"
+curl -i "http://localhost:${WEB_PORT:-8080}/api/ready"
+```
+
+Protected routes return 401 for missing or expired sessions. The admin route returns 403 for a signed-in user without the admin role. Sessions expire after 24 hours. Browser cookie writes require the configured origin. Scripts can send requests without an Origin header and reuse the cookie from sign-in.
 
 ### Without Docker
 
@@ -39,10 +76,17 @@ npm --prefix backend ci
 npm --prefix frontend ci
 ```
 
-Run each app in its own terminal:
+Use a local PostgreSQL 18 database. Export `POSTGRES_PASSWORD` and set `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, and `POSTGRES_DB` as needed. Defaults are `127.0.0.1`, `5432`, and `rate_limiter` for both user and database. Build and migrate with:
 
 ```sh
-npm --prefix backend run start:dev  # http://localhost:3000
+npm --prefix backend run build
+npm --prefix backend run db:migrate
+```
+
+To seed demo accounts here, export the same three demo password variables and run `npm --prefix backend run db:seed:demo`. Run each app in its own terminal:
+
+```sh
+SESSION_ALLOW_HTTP=true SESSION_ORIGIN=http://localhost:5173 npm --prefix backend run start:dev
 npm --prefix frontend run dev      # http://localhost:5173
 ```
 
@@ -52,11 +96,23 @@ npm --prefix frontend run dev      # http://localhost:5173
 npm --prefix backend test
 npm --prefix backend run test:e2e
 npm --prefix backend run lint
+npm --prefix backend run format:check
 npm --prefix backend run build
 npm --prefix frontend test
 npm --prefix frontend run lint
 npm --prefix frontend run format:check
 npm --prefix frontend run build
+```
+
+### Isolated PostgreSQL integration
+
+Run from the repository root on a machine with Docker and loopback socket access. This uses a separate Compose project and a PostgreSQL service backed by temporary storage. Choose an unused loopback port. The integration suite verifies readiness against the migrated database and expects 503 while a required session column is missing.
+
+```sh
+export TEST_POSTGRES_PORT=55432
+docker compose --env-file /dev/null -p identity-m2-test -f compose.identity-test.yaml up -d --wait
+npm --prefix backend run test:integration
+docker compose --env-file /dev/null -p identity-m2-test -f compose.identity-test.yaml down
 ```
 
 ## Extending the frontend

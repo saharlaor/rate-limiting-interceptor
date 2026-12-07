@@ -1,0 +1,17 @@
+services:
+  postgres:
+    image: postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+    environment:
+      POSTGRES_DB: identity_test
+      POSTGRES_USER: identity_test
+      POSTGRES_PASSWORD: identity-test-only
+    tmpfs:
+      - /var/lib/postgresql
+    ports:
+      - '127.0.0.1:${TEST_POSTGRES_PORT:-55432}:5432'
+    healthcheck:
+      test:
+        [CMD, pg_isready, -h, 127.0.0.1, -U, identity_test, -d, identity_test]
+      interval: 2s
+      timeout: 3s
+      retries: 20
