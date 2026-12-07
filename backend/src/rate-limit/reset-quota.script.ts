@@ -34,6 +34,7 @@ end
 
 if windowEnd > intendedEnd then return record('expired') end
 
+local key = KEYS[1]
 ${READ_QUOTA_USAGE_LUA}
 -- Verify that rollback is permitted before creating an applied receipt.
 if used > 0 and not redis.acl_check_cmd('DEL', KEYS[2]) then

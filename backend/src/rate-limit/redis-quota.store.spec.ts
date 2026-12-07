@@ -29,6 +29,36 @@ describe('RedisQuotaStore', () => {
     vi.useRealTimers();
   });
 
+  it('reads the entire page using one Redis evaluation and retains zero usage', async () => {
+    client.eval.mockResolvedValue([3_600_000, 1, 0, 91, 0]);
+    await expect(store.snapshot(['a', 'b', 'c'])).resolves.toEqual({
+      windowEnd: 3_600_000,
+      sampledAt: 1,
+      used: [0, 91, 0],
+    });
+    expect(client.eval).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("redis.call('TIME')"),
+      {
+        keys: ['a', 'b', 'c'].map(
+          (id) => 'rate-limiting-interceptor:quota:v1:' + id,
+        ),
+        arguments: [],
+      },
+    );
+  });
+
+  it.each([[3_600_000], [0, 1], [3_600_000, -1], [3_600_000, 1.5]])(
+    'rejects invalid quota snapshot replies (%j, %j)',
+    async (windowEnd, used?: number) => {
+      client.eval.mockResolvedValue(
+        used === undefined ? [windowEnd] : [windowEnd, 1, used],
+      );
+      await expect(store.snapshot(['a'])).rejects.toThrow(
+        'Invalid quota Redis',
+      );
+    },
+  );
+
   it('fails closed on an invalid reply', async () => {
     client.eval.mockResolvedValue([1, 0, 'not a timestamp', 0]);
     await expect(store.admit('account')).rejects.toThrow(
@@ -112,6 +142,50 @@ describe('RedisQuotaStore', () => {
       }
     },
   );
+
+  it('isolates a stalled snapshot and its cooldown from quota writes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const reader = { ...client, eval: vi.fn(), destroy: vi.fn() };
+    createClient.mockReturnValueOnce(client).mockReturnValueOnce(reader);
+    client.eval.mockResolvedValue([1, 99, 3_600_000, 0]);
+    await store.admit('account');
+    reader.eval.mockImplementation(() => new Promise(() => {}));
+
+    const stalled = store.snapshot(['account']);
+    const timedOut = expect(stalled).rejects.toThrow('deadline exceeded');
+    await vi.dynamicImportSettled();
+    expect(reader.eval).toHaveBeenCalledTimes(1);
+    await expect(store.admit('account')).resolves.toMatchObject({
+      admitted: true,
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    await timedOut;
+    expect(reader.destroy).toHaveBeenCalledTimes(1);
+    expect(client.destroy).not.toHaveBeenCalled();
+    await expect(store.snapshot(['account'])).rejects.toThrow('unavailable');
+    client.eval.mockResolvedValueOnce('applied');
+    await expect(
+      store.resetUsage('account', 'operation', 3_600_000),
+    ).resolves.toBe('applied');
+    await expect(store.admit('account')).resolves.toMatchObject({
+      admitted: true,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    const replacement = {
+      ...reader,
+      eval: vi.fn().mockResolvedValue([3_600_000, 1, 1]),
+      destroy: vi.fn(),
+    };
+    createClient.mockReturnValueOnce(replacement);
+    await expect(store.snapshot(['account'])).resolves.toEqual({
+      windowEnd: 3_600_000,
+      sampledAt: 1,
+      used: [1],
+    });
+    store.onModuleDestroy();
+    expect(replacement.destroy).toHaveBeenCalledTimes(1);
+    expect(client.destroy).toHaveBeenCalledTimes(1);
+  });
 
   it('bounds a stalled command and does not replay the ambiguous charge', async () => {
     vi.useFakeTimers();

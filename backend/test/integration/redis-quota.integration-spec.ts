@@ -18,6 +18,8 @@ describe('Redis quota admission', () => {
   const accounts = [randomUUID(), randomUUID(), randomUUID()];
   const resetAccounts = Array.from({ length: 3 }, () => randomUUID());
   const resetOperations = Array.from({ length: 4 }, () => randomUUID());
+  const snapshotAccounts = Array.from({ length: 4 }, () => randomUUID());
+  const snapshotOperation = randomUUID();
   let redis: RedisClientType;
 
   beforeAll(async () => {
@@ -36,12 +38,58 @@ describe('Redis quota admission', () => {
     try {
       if (redis?.isReady)
         await redis.del([
-          ...[...accounts, ...resetAccounts].map(quotaKey),
-          ...resetOperations.map(resetReceiptKey),
+          ...[...accounts, ...resetAccounts, ...snapshotAccounts].map(quotaKey),
+          ...[...resetOperations, snapshotOperation].map(resetReceiptKey),
         ]);
     } finally {
       if (redis?.isOpen) redis.destroy();
       vi.unstubAllEnvs();
+    }
+  });
+
+  it('reads an atomic, read-only snapshot of fresh, used, reset and stale counters', async () => {
+    const [absent, used, reset, stale] = snapshotAccounts;
+    for (let attempt = 0; ; attempt++) {
+      const windowEnd = await stores[0].currentWindowEnd();
+      try {
+        await stores[0].admit(used);
+        await stores[1].admit(reset);
+        await redis.set(quotaKey(stale), windowEnd - hour + ':99');
+        expect(await stores[1].snapshot(snapshotAccounts)).toEqual({
+          windowEnd,
+          sampledAt: expect.any(Number),
+          used: [0, 1, 1, 0],
+        });
+        expect(
+          await stores[0].resetUsage(reset, snapshotOperation, windowEnd),
+        ).toBe('applied');
+        expect(await stores[1].snapshot(snapshotAccounts)).toEqual({
+          windowEnd,
+          sampledAt: expect.any(Number),
+          used: [0, 1, 0, 0],
+        });
+        expect(await redis.mGet(snapshotAccounts.map(quotaKey))).toEqual([
+          null,
+          windowEnd + ':1',
+          windowEnd + ':0',
+          windowEnd - hour + ':99',
+        ]);
+        expect(await redis.pExpireTime(quotaKey(used))).toBe(windowEnd);
+        expect(await redis.pExpireTime(quotaKey(reset))).toBe(windowEnd);
+        await redis.set(quotaKey(absent), 'invalid');
+        await expect(stores[0].snapshot(snapshotAccounts)).rejects.toThrow(
+          'Invalid quota state',
+        );
+        return;
+      } catch (error) {
+        if (attempt > 0 || (await stores[0].currentWindowEnd()) === windowEnd) {
+          throw error;
+        }
+        await redis.del([
+          ...snapshotAccounts.map(quotaKey),
+          resetReceiptKey(snapshotOperation),
+        ]);
+      }
     }
   });
 

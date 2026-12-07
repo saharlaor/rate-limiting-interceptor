@@ -3,6 +3,7 @@ import type { RedisClientType } from '@redis/client';
 import {
   ADMIT_QUOTA_SCRIPT,
   DEFAULT_HOURLY_QUOTA,
+  SNAPSHOT_QUOTA_SCRIPT,
   quotaKey,
 } from './admit-quota.script.js';
 import type { QuotaDecision, QuotaStore } from './quota-store.js';
@@ -20,88 +21,12 @@ interface Connection {
   client?: RedisClientType;
 }
 
-export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
+class QuotaRedisConnection {
   private connection?: Connection;
   private retryAfter = 0;
   private closed = false;
 
-  async admit(accountId: string): Promise<QuotaDecision> {
-    return this.parseDecision(
-      await this.evaluate(
-        ADMIT_QUOTA_SCRIPT,
-        [quotaKey(accountId)],
-        [String(DEFAULT_HOURLY_QUOTA)],
-      ),
-    );
-  }
-
-  async currentWindowEnd(): Promise<number> {
-    const reply = await this.evaluate(CURRENT_QUOTA_WINDOW_SCRIPT, [], []);
-    if (
-      typeof reply !== 'number' ||
-      !Number.isSafeInteger(reply) ||
-      reply <= 0 ||
-      reply > 8.64e15 ||
-      reply % 3_600_000 !== 0
-    ) {
-      throw new Error('Invalid quota Redis window');
-    }
-    return reply;
-  }
-
-  async resetUsage(accountId: string, operationId: string, windowEnd: number) {
-    let dispatched = false;
-    try {
-      const reply = await this.evaluateReset(
-        accountId,
-        operationId,
-        windowEnd,
-        'apply',
-        () => {
-          dispatched = true;
-        },
-      );
-      if (reply === 'applied' || reply === 'expired') return reply;
-      throw new Error('Invalid quota reset reply');
-    } catch (error) {
-      // Only a failure before hand-off to node-redis proves non-application.
-      if (!dispatched) return 'not_applied' as const;
-      throw error;
-    }
-  }
-
-  async resetReceipt(
-    accountId: string,
-    operationId: string,
-    windowEnd: number,
-  ) {
-    const reply = await this.evaluateReset(
-      accountId,
-      operationId,
-      windowEnd,
-      'inspect',
-    );
-    if (reply === 'applied' || reply === 'expired' || reply === null)
-      return reply;
-    throw new Error('Invalid quota reset receipt reply');
-  }
-
-  private evaluateReset(
-    accountId: string,
-    operationId: string,
-    windowEnd: number,
-    mode: 'apply' | 'inspect',
-    onDispatch?: () => void,
-  ) {
-    return this.evaluate(
-      RESET_QUOTA_SCRIPT,
-      [quotaKey(accountId), resetReceiptKey(operationId)],
-      [accountId, String(windowEnd), mode],
-      onDispatch,
-    );
-  }
-
-  private async evaluate(
+  async evaluate(
     script: string,
     keys: string[],
     args: string[],
@@ -187,9 +112,135 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
     if (connection.client?.isOpen) connection.client.destroy();
   }
 
-  onModuleDestroy(): void {
+  close(): void {
     this.closed = true;
     this.disconnect(this.connection);
+  }
+}
+
+export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
+  private readonly quota = new QuotaRedisConnection();
+  private readonly snapshots = new QuotaRedisConnection();
+
+  async admit(accountId: string): Promise<QuotaDecision> {
+    return this.parseDecision(
+      await this.quota.evaluate(
+        ADMIT_QUOTA_SCRIPT,
+        [quotaKey(accountId)],
+        [String(DEFAULT_HOURLY_QUOTA)],
+      ),
+    );
+  }
+
+  async snapshot(accountIds: readonly string[]) {
+    const reply = await this.snapshots.evaluate(
+      SNAPSHOT_QUOTA_SCRIPT,
+      accountIds.map(quotaKey),
+      [],
+    );
+    if (!Array.isArray(reply) || reply.length !== accountIds.length + 2) {
+      throw new Error('Invalid quota Redis snapshot');
+    }
+    const [end, sampledAt, ...counters]: unknown[] = reply;
+    const windowEnd = this.parseWindowEnd(end);
+    if (
+      typeof sampledAt !== 'number' ||
+      !Number.isSafeInteger(sampledAt) ||
+      sampledAt < windowEnd - 3_600_000 ||
+      sampledAt >= windowEnd
+    ) {
+      throw new Error('Invalid quota Redis snapshot time');
+    }
+    return {
+      windowEnd,
+      sampledAt,
+      used: counters.map((used) => {
+        if (
+          typeof used !== 'number' ||
+          !Number.isSafeInteger(used) ||
+          used < 0
+        ) {
+          throw new Error('Invalid quota Redis usage');
+        }
+        return used;
+      }),
+    };
+  }
+
+  async currentWindowEnd(): Promise<number> {
+    return this.parseWindowEnd(
+      await this.quota.evaluate(CURRENT_QUOTA_WINDOW_SCRIPT, [], []),
+    );
+  }
+
+  private parseWindowEnd(reply: unknown): number {
+    if (
+      typeof reply !== 'number' ||
+      !Number.isSafeInteger(reply) ||
+      reply <= 0 ||
+      reply > 8.64e15 ||
+      reply % 3_600_000 !== 0
+    ) {
+      throw new Error('Invalid quota Redis window');
+    }
+    return reply;
+  }
+
+  async resetUsage(accountId: string, operationId: string, windowEnd: number) {
+    let dispatched = false;
+    try {
+      const reply = await this.evaluateReset(
+        accountId,
+        operationId,
+        windowEnd,
+        'apply',
+        () => {
+          dispatched = true;
+        },
+      );
+      if (reply === 'applied' || reply === 'expired') return reply;
+      throw new Error('Invalid quota reset reply');
+    } catch (error) {
+      // Only a failure before hand-off to node-redis proves non-application.
+      if (!dispatched) return 'not_applied' as const;
+      throw error;
+    }
+  }
+
+  async resetReceipt(
+    accountId: string,
+    operationId: string,
+    windowEnd: number,
+  ) {
+    const reply = await this.evaluateReset(
+      accountId,
+      operationId,
+      windowEnd,
+      'inspect',
+    );
+    if (reply === 'applied' || reply === 'expired' || reply === null)
+      return reply;
+    throw new Error('Invalid quota reset receipt reply');
+  }
+
+  private evaluateReset(
+    accountId: string,
+    operationId: string,
+    windowEnd: number,
+    mode: 'apply' | 'inspect',
+    onDispatch?: () => void,
+  ) {
+    return this.quota.evaluate(
+      RESET_QUOTA_SCRIPT,
+      [quotaKey(accountId), resetReceiptKey(operationId)],
+      [accountId, String(windowEnd), mode],
+      onDispatch,
+    );
+  }
+
+  onModuleDestroy(): void {
+    this.quota.close();
+    this.snapshots.close();
   }
 
   private parseDecision(reply: unknown): QuotaDecision {

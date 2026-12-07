@@ -46,9 +46,10 @@ export class ResetUsageService {
     }
   }
 
-  async status(operationId: string): Promise<AdminOperation> {
-    const operation = await this.read(operationId);
-    if (!operation) throw new NotFoundException('Admin operation not found');
+  async status(operationId: string, actorId: string): Promise<AdminOperation> {
+    const operation = await this.read(operationId, actorId);
+    if (!operation || operation.actorId !== actorId)
+      throw new NotFoundException('Admin operation not found');
     return operation;
   }
 
@@ -84,7 +85,9 @@ export class ResetUsageService {
     }
 
     if (!operation) {
-      return this.reconcile(await this.status(intent.operationId), intent);
+      const reserved = await this.read(intent.operationId);
+      if (!reserved) throw new NotFoundException('Admin operation not found');
+      return this.reconcile(reserved, intent);
     }
 
     // Only the confirmed INSERT winner can dispatch. An ambiguous INSERT or a
@@ -102,9 +105,12 @@ export class ResetUsageService {
     return this.record(operation, outcome);
   }
 
-  private async read(operationId: string): Promise<AdminOperation | null> {
+  private async read(
+    operationId: string,
+    actorId?: string,
+  ): Promise<AdminOperation | null> {
     try {
-      return await this.audit.find(operationId);
+      return await this.audit.find(operationId, actorId);
     } catch {
       this.unavailable(operationId, 'read');
     }

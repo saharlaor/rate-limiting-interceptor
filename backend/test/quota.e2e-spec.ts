@@ -206,6 +206,7 @@ describe('Shared account quota over HTTP', () => {
     ) =>
       server
         .post(`/admin/accounts/${account}/reset-usage`)
+        .set('X-Expected-Admin-Id', admin.id)
         .set('Cookie', adminCookie)
         .send({ operationId: id, windowEnd: windowIntent });
 
@@ -217,6 +218,7 @@ describe('Shared account quota over HTTP', () => {
       expect(record).toHaveBeenCalledTimes(3);
       await first
         .get(`/admin/operations/${operationId}`)
+        .set('X-Expected-Admin-Id', admin.id)
         .set('Cookie', adminCookie)
         .expect(200)
         .expect(({ body }) => expect(body.outcome).toBe('pending'));

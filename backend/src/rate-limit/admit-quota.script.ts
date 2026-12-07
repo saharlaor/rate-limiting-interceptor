@@ -12,7 +12,7 @@ local windowEnd = (math.floor(now / 3600000) + 1) * 3600000
 
 export const READ_QUOTA_USAGE_LUA = `
 local used = 0
-local state = redis.call('GET', KEYS[1])
+local state = redis.call('GET', key)
 if state then
   local savedEnd, savedUsed = string.match(state, '^(%d+):(%d+)$')
   if not savedEnd or tonumber(savedEnd) % 3600000 ~= 0 or tonumber(savedEnd) > windowEnd
@@ -25,8 +25,19 @@ if state then
 end
 `;
 
+export const SNAPSHOT_QUOTA_SCRIPT = `
+${QUOTA_WINDOW_LUA}
+local snapshot = {windowEnd, now}
+for _, key in ipairs(KEYS) do
+  ${READ_QUOTA_USAGE_LUA}
+  snapshot[#snapshot + 1] = used
+end
+return snapshot
+`;
+
 export const ADMIT_QUOTA_SCRIPT = `
 ${QUOTA_WINDOW_LUA}
+local key = KEYS[1]
 ${READ_QUOTA_USAGE_LUA}
 local limit = tonumber(ARGV[1])
 

@@ -203,17 +203,29 @@ retention cutoff.
 
 ### HTTP contract
 
-All three endpoints require an authenticated admin session, are quota-exempt,
-and return `Cache-Control: no-store` on successful responses.
+These four endpoints require an authenticated admin session, are quota-exempt,
+and return `Cache-Control: no-store`, including on authorization and validation
+errors. The accounts GET, reset POST, and operation-status GET require
+`X-Expected-Admin-Id` with the UUID of the admin the client expects to be signed
+in. Missing or invalid values return `400`. If the authenticated admin differs
+from the expected admin, the server returns `403` with
+`code: "ADMIN_ID_MISMATCH"` before calling the account or operation service.
+The authenticated principal supplies the audit actor ID.
+
+- `GET /admin/accounts` returns `200` with `accounts`, `nextCursor`, `windowEnd`,
+  and `sampledAt` (Unix milliseconds sampled by Redis in the same read).
+  It pages by ascending UUID, with optional `after` and `limit` (1–50,
+  default 20). A quota snapshot failure returns `503`.
 
 - `GET /admin/quota-window` returns `200` with
   `{"windowEnd":"2026-12-07T18:00:00.000Z"}`, using Redis time. It reads
   no audit records and changes no Redis or PostgreSQL state. Call it when
-  starting a new reset intent.
+  starting a new reset intent outside the dashboard.
 - `POST /admin/accounts/{targetId}/reset-usage` accepts a JSON body containing
   exactly `operationId` (UUID) and `windowEnd` (canonical UTC hour-end in
   `YYYY-MM-DDTHH:00:00.000Z` form). The target must be an existing account.
-  Generate one UUID per intended action and copy the window end from the GET.
+  Generate one UUID per intended action and copy the window end from the accounts
+  or quota-window GET.
   Preserve both fields on every retry. A reserved ID may only be reused by
   the original actor for the original target, action, and window end. UUIDs
   are normalized to lowercase. Cookie
@@ -222,9 +234,9 @@ and return `Cache-Control: no-store` on successful responses.
   yielding `401` before the route's same-origin guard runs. If authentication
   succeeds and the route guard rejects the headers, the response is `403`.
   Both denials occur before any reset audit or quota changes.
-- `GET /admin/operations/{operationId}` lets any admin inspect the PostgreSQL
-  record without a Redis call. It returns `200` with the stored record or
-  `404` if no record is visible.
+- `GET /admin/operations/{operationId}` lets the originating admin inspect the
+  PostgreSQL record without a Redis call. It returns `200` with the stored
+  record or `404` if no record is visible to that actor.
 
 The POST and operation-status GET use this operation representation. The window runs from one
 hour before `windowEnd` up to that timestamp, exclusive.
@@ -242,22 +254,23 @@ hour before `windowEnd` up to that timestamp, exclusive.
 }
 ```
 
-| POST status | Meaning |
-| --- | --- |
-| `200` | `applied`. Redis completed the reset and PostgreSQL recorded the outcome. Zero prior charges count as a successful no-op. |
-| `202` | `pending`. PostgreSQL confirmed a pending row and the outcome could not yet be verified in both stores. |
-| `409` with an operation | `expired` means Redis proved the original window had elapsed before the sole dispatch could apply. `not_applied` means the request was proven to have stopped before handing off the reset command. |
-| `409` with a Nest error | `Operation ID is already bound to another intent` means a reserved ID conflicts with the POST. `Requested window is not the current Redis quota window` means the server found no reservation for the ID and the requested window was past or future according to Redis. This POST did not reserve or dispatch a reset. |
-| `400`, `401`, `403`, `404` | Invalid input, missing or ignored session credentials, denied role or write headers, or missing target, respectively. |
-| `503` | `Unable to verify admin operation`. The service could not verify the operation or prepare a confirmed pending record for dispatch. Inspect or retry with the original ID and window end. |
+| POST status                | Meaning                                                                                                                                                                                                                                                                                                                 |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `200`                      | `applied`. Redis completed the reset and PostgreSQL recorded the outcome. Zero prior charges count as a successful no-op.                                                                                                                                                                                               |
+| `202`                      | `pending`. PostgreSQL confirmed a pending row and the outcome could not yet be verified in both stores.                                                                                                                                                                                                                 |
+| `409` with an operation    | `expired` means Redis proved the original window had elapsed before the sole dispatch could apply. `not_applied` means the request was proven to have stopped before handing off the reset command.                                                                                                                     |
+| `409` with a Nest error    | `Operation ID is already bound to another intent` means a reserved ID conflicts with the POST. `Requested window is not the current Redis quota window` means the server found no reservation for the ID and the requested window was past or future according to Redis. This POST did not reserve or dispatch a reset. |
+| `400`, `401`, `403`, `404` | Invalid input, missing or ignored session credentials, denied role or write headers, or missing target, respectively.                                                                                                                                                                                                   |
+| `503`                      | `Unable to verify admin operation`. The service could not verify the operation or prepare a confirmed pending record for dispatch. Inspect or retry with the original ID and window end.                                                                                                                                |
 
-Both GETs return `401` for missing credentials and `403` for a denied role.
+All GETs return `401` for missing credentials and `403` for a denied role.
 The status GET also returns `400` for invalid IDs and `503` when PostgreSQL
 status cannot be verified. The window GET returns `503` with
 `Unable to verify current quota window` when Redis time cannot be verified.
 
 For example, after the window GET above, send the following JSON to
-`POST /admin/accounts/c0d486fb-568f-4783-8448-34dd9cea0a23/reset-usage`.
+`POST /admin/accounts/c0d486fb-568f-4783-8448-34dd9cea0a23/reset-usage`
+with `X-Expected-Admin-Id: 874abd1a-0bae-4d7e-9f64-a0e5060c60ef`.
 After a timeout, `503`, or `202`, any repeat POST uses the same URL, actor,
 and exact body, even if the current hour has changed.
 
@@ -270,12 +283,15 @@ and exact body, even if the current hour has changed.
 
 ### Operator reconciliation
 
-1. Retrieve the operation by ID using the admin GET endpoint. Logs named
+1. Retrieve the operation by ID using the originating admin's active session
+   and that admin's ID in `X-Expected-Admin-Id`. Investigate under any other
+   actor through the logs and the existing authorized PostgreSQL audit access.
+   Logs named
    `admin_operation_unconfirmed` and `admin_operation_unavailable` carry the
    operation ID and phase. A missing row following a failed POST is a
    point-in-time read. Keep the same ID and window end for that intent.
 2. For a pending row, repeat the original POST using the original actor's
-   active admin session, target, ID, and window end. This checks Redis for the bound
+   active admin session, expected-admin header, target, ID, and window end. This checks Redis for the bound
    receipt and attempts to record its outcome in PostgreSQL. A duplicate
    racing the first request can return `202` while it finishes. Terminal
    duplicates return the stored result.
@@ -289,12 +305,14 @@ and exact body, even if the current hour has changed.
 Only a request that receives confirmation of its own new SQL insert hands off
 a reset command. The service retries result recording and receipt reads up to
 three attempts and shares the limiter's Redis deadlines and reconnect
-behavior. Existing pending rows are reconciled by evidence alone. If the
+behavior. Dashboard snapshots have their own lazy connection, deadline, and
+reconnect cooldown to the same Redis service. A service-wide outage can affect
+both connections. Existing pending rows are reconciled by evidence alone. If the
 process stops after the SQL insert, receives an ambiguous insert response, or
 loses the receipt before confirmation, the operation can remain pending
 indefinitely. Successful confirmation attests to the observed Redis result
 and PostgreSQL record. Redis persistence and the existing Redis state-loss
 limits still apply.
 
-The remaining admin actions, background reconciliation, history and dashboard
-work, and the general Redis state-loss procedure are deferred.
+The remaining admin actions, background reconciliation, dashboard history and
+analytics, and the general Redis state-loss procedure are deferred.

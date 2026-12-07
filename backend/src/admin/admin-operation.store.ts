@@ -32,10 +32,13 @@ const columns = `
 export class AdminOperationStore {
   constructor(@InjectDataSource() private readonly database: DataSource) {}
 
-  async find(operationId: string): Promise<AdminOperation | null> {
+  async find(
+    operationId: string,
+    actorId?: string,
+  ): Promise<AdminOperation | null> {
     const [row] = await this.database.query<AdminOperation[]>(
-      `SELECT ${columns} FROM admin_operations WHERE operation_id = $1`,
-      [operationId],
+      `SELECT ${columns} FROM admin_operations WHERE operation_id = $1${actorId === undefined ? '' : ' AND actor_id = $2'}`,
+      actorId === undefined ? [operationId] : [operationId, actorId],
     );
     return row ?? null;
   }
