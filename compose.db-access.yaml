@@ -1,0 +1,9 @@
+services:
+  postgres:
+    ports:
+      - '127.0.0.1:55433:5432'
+    networks: [data, db-access]
+
+networks:
+  db-access:
+    driver: bridge

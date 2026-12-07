@@ -34,6 +34,30 @@ docker compose up --build --wait
 
 Both modes use one loopback-bound public port by default and mount named volumes for PostgreSQL and Redis. `docker compose down` keeps those volumes; `down --volumes` deletes the stored data. In deployment, the hosting platform terminates HTTPS and proxies to NGINX; the Compose demo itself serves HTTP. Identity uses PostgreSQL. Both Compose modes default to HTTP at `http://localhost:$WEB_PORT` (`8080` by default). Set `WEB_ORIGIN` to the exact browser origin if you use a different hostname. For HTTPS, set `WEB_ORIGIN=https://your-host` and `SESSION_ALLOW_HTTP=false`.
 
+### Optional PostgreSQL access from an IDE
+
+From the repository root, add the database access overlay to the existing development project. If you started the project with a custom `-p` or `COMPOSE_PROJECT_NAME`, reuse that project name. To apply the overlay to the full dev stack, run:
+
+```sh
+docker compose -f compose.yaml -f compose.dev.yaml -f compose.db-access.yaml up --build --wait
+```
+
+If the stack is already running and all you need is IDE access, apply the change to PostgreSQL alone:
+
+```sh
+docker compose -f compose.yaml -f compose.dev.yaml -f compose.db-access.yaml up -d --no-deps --wait postgres
+```
+
+Compose may recreate PostgreSQL to apply the port mapping, briefly disconnecting database clients. The existing `postgres-data` named volume is reused. PostgreSQL stays on the internal `data` network and also joins a dedicated bridge for publishing the loopback port. Keep including the overlay in subsequent dev stack `up` commands while you want IDE access.
+
+| IDE setting | Value                                                  |
+| ----------- | ------------------------------------------------------ |
+| Host        | `127.0.0.1`                                            |
+| Port        | `55433`                                                |
+| Database    | `rate_limiter`                                         |
+| User        | `rate_limiter`                                         |
+| Password    | Your existing `POSTGRES_PASSWORD` for the dev database |
+
 ### Optional demo accounts
 
 With PostgreSQL running and migrations applied, export `DEMO_ADMIN_PASSWORD`, `DEMO_USER1_PASSWORD`, and `DEMO_USER2_PASSWORD` using your shell or secret manager. Run the seed explicitly:
