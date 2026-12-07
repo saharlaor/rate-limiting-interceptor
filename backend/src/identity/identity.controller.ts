@@ -1,3 +1,4 @@
+import { RateLimitExempt } from '../rate-limit/rate-limit-exempt.decorator.js';
 import { CurrentUser, Public, SignInService } from '@nestjs/authentication';
 import { Can, Policy } from '@nestjs/authorization';
 import {
@@ -38,6 +39,7 @@ export class IdentityController {
 
   @Public()
   @UseGuards(SameOriginGuard)
+  @RateLimitExempt()
   @Post('auth/sign-in')
   @HttpCode(200)
   @Header('Cache-Control', 'no-store')
@@ -54,6 +56,7 @@ export class IdentityController {
 
   @Public()
   @UseGuards(SameOriginGuard)
+  @RateLimitExempt()
   @Post('auth/sign-out')
   @HttpCode(204)
   @Header('Cache-Control', 'no-store')
@@ -74,6 +77,7 @@ export class IdentityController {
   }
 
   @Can.Anyone()
+  @RateLimitExempt()
   @Get('auth/me')
   @Header('Cache-Control', 'no-store')
   me(@CurrentUser() account: AccountIdentity) {
@@ -81,6 +85,7 @@ export class IdentityController {
   }
 
   @Can.Anyone()
+  // Demo entry point for the shared account quota.
   @Get('limited')
   @Header('Cache-Control', 'no-store')
   limited(@CurrentUser() account: AccountIdentity) {
@@ -88,6 +93,7 @@ export class IdentityController {
   }
 
   @Can(AdminPolicy, 'access')
+  @RateLimitExempt()
   @Get('admin/check')
   @Header('Cache-Control', 'no-store')
   adminCheck() {

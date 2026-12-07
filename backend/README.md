@@ -130,3 +130,62 @@ Nest is an MIT-licensed open source project. It can grow thanks to the sponsors 
 ## License
 
 Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+
+## Hourly account quota
+
+`GET /limited` is the demo route. Sign in through `POST /auth/sign-in` and
+send the session cookie with the request. Covered HTTP routes share 100
+admissions per authenticated account in each fixed UTC hour. Successful covered
+responses include `x-count` with the remaining quota from that admission,
+including `0` on the last slot. Exhaustion returns `429` with a UTC `retryAt`
+and a whole-second `Retry-After` rounded up to the boundary. An admitted
+request consumes a slot before validation or handler execution.
+
+`@RateLimitExempt()` marks auth, liveness, readiness, and admin routes.
+Authentication and authorization still run for routes that require them.
+Quota Redis uses `REDIS_URL` (defaults to `redis://127.0.0.1:6379`). Compose
+uses its private Redis service. Redis determines the UTC window and atomically
+checks and charges usage. Connection and command time share a 500 ms deadline.
+A missing or uncertain admission decision returns `503` without executing
+the handler. After a connection failure, a later request can reconnect after
+a one-second cooldown. Ambiguous writes are never replayed.
+
+Known Redis state-loss detection and recovery are a later slice under Q5c/Q5d
+in [DECISIONS.md](../DECISIONS.md). That contract requires affected covered
+traffic to receive `503` until state is verified or the affected hour ends
+and surviving policy is recovered. Quota overrides, pause and other admin
+mutations, activity history, analytics, sockets, and frontend work are later
+slices.
+
+### Supervisor verification
+
+From the repository root, install locked dependencies and run the Docker-free
+checks. The HTTP suite needs permission to bind a loopback socket.
+
+```sh
+npm --prefix backend ci
+npm --prefix backend test
+npm --prefix backend run test:e2e
+npm --prefix backend run lint
+npm --prefix backend run format:check
+npm --prefix backend run build
+(cd backend && npm exec -- tsc --noEmit --incremental false)
+```
+
+Run the opt-in suites against the isolated Compose project. The explicit empty
+env file prevents Compose from reading the repository's local environment
+file. Only synthetic PostgreSQL credentials are used. The HTTP suite starts two
+local API instances and checks the full batch within one Redis UTC hour. Start
+it with more than 30 seconds left in the hour.
+
+```sh
+export TEST_POSTGRES_PORT=55432 TEST_REDIS_PORT=56379
+docker compose --env-file /dev/null -p rate-limiter-quota-test -f compose.identity-test.yaml -f compose.quota-test.yaml up -d --wait
+npm --prefix backend run test:integration
+npm --prefix backend run test:e2e:quota
+docker compose --env-file /dev/null -p rate-limiter-quota-test -f compose.identity-test.yaml -f compose.quota-test.yaml down
+```
+
+For Redis-only integration verification, use
+`npm --prefix backend run test:integration:quota` with the isolated Redis
+service running and `TEST_REDIS_PORT` exported.

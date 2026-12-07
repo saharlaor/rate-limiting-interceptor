@@ -46,15 +46,15 @@ docker compose run --build --rm --no-deps \
 
 The accounts are `admin@example.test` (admin), `user1@example.test` (user), and `user2@example.test` (user). Each gets the password from the corresponding variable. Rerunning the seed preserves existing accounts, roles, and passwords.
 
-| Method and public path    | Behavior                                                                                                                                            |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/`               | Public liveness. Returns the starter response independently of database availability.                                                               |
-| `GET /api/ready`          | Public readiness. Returns 200 with `{"status":"ok"}` or 503 with `{"status":"unavailable"}`.                                                        |
-| `POST /api/auth/sign-in`  | Accepts JSON with `email` and `password`. Returns `id`, `email`, and `role` and sets an opaque HttpOnly cookie.                                     |
-| `POST /api/auth/sign-out` | Returns 204 after sign-out or when no session cookie was sent. If revocation cannot be confirmed, returns 503 and preserves the cookie for a retry. |
-| `GET /api/auth/me`        | Returns the current account.                                                                                                                        |
-| `GET /api/limited`        | Returns the authenticated `userId` for the future limiter route.                                                                                    |
-| `GET /api/admin/check`    | Returns the admin role after a server-side policy check.                                                                                            |
+| Method and public path    | Behavior                                                                                                                                                                 |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /api/`               | Public liveness. Returns the starter response independently of database availability.                                                                                    |
+| `GET /api/ready`          | Public readiness. Returns 200 with `{"status":"ok"}` or 503 with `{"status":"unavailable"}`.                                                                             |
+| `POST /api/auth/sign-in`  | Accepts JSON with `email` and `password`. Returns `id`, `email`, and `role` and sets an opaque HttpOnly cookie.                                                          |
+| `POST /api/auth/sign-out` | Returns 204 after sign-out or when no session cookie was sent. If revocation cannot be confirmed, returns 503 and preserves the cookie for a retry.                      |
+| `GET /api/auth/me`        | Returns the current account.                                                                                                                                             |
+| `GET /api/limited`        | Uses one of 100 admissions per account per UTC hour. Returns `userId` and the remaining quota in `x-count`, or 429 on exhaustion and 503 when quota cannot be confirmed. |
+| `GET /api/admin/check`    | Returns the admin role after a server-side policy check.                                                                                                                 |
 
 Compose probes `GET /ready` directly on the backend. It tests PostgreSQL access to the identity tables and waits at most one second for the probe. Apply the migration before starting the stack so the backend can become healthy and Compose can start the frontend. PostgreSQL is required for API startup. Quota Redis is independent of identity readiness and startup.
 
@@ -83,7 +83,9 @@ npm --prefix backend run build
 npm --prefix backend run db:migrate
 ```
 
-To seed demo accounts here, export the same three demo password variables and run `npm --prefix backend run db:seed:demo`. Run each app in its own terminal:
+To seed demo accounts here, export the same three demo password variables and run `npm --prefix backend run db:seed:demo`. For `GET /api/limited`, run Redis locally or set `REDIS_URL` to a reachable Redis instance. The default is `redis://127.0.0.1:6379`. API startup and quota-exempt routes work without Redis.
+
+Run each app in its own terminal:
 
 ```sh
 SESSION_ALLOW_HTTP=true SESSION_ORIGIN=http://localhost:5173 npm --prefix backend run start:dev
@@ -106,14 +108,16 @@ npm --prefix frontend run build
 
 ### Isolated PostgreSQL integration
 
-Run from the repository root on a machine with Docker and loopback socket access. This uses a separate Compose project and a PostgreSQL service backed by temporary storage. Choose an unused loopback port. The integration suite verifies readiness against the migrated database and expects 503 while a required session column is missing.
+Run from the repository root on a machine with Docker and loopback socket access. This uses a separate Compose project and a PostgreSQL service backed by temporary storage. Choose an unused loopback port. The filtered identity suite verifies readiness against the migrated database and expects 503 while a required session column is missing.
 
 ```sh
 export TEST_POSTGRES_PORT=55432
 docker compose --env-file /dev/null -p identity-m2-test -f compose.identity-test.yaml up -d --wait
-npm --prefix backend run test:integration
+npm --prefix backend run test:integration -- test/integration/identity.integration-spec.ts
 docker compose --env-file /dev/null -p identity-m2-test -f compose.identity-test.yaml down
 ```
+
+For the combined PostgreSQL and Redis integration suites and the two-app quota HTTP test, see [Quota supervisor verification](backend/README.md#supervisor-verification).
 
 ## Extending the frontend
 

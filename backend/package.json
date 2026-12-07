@@ -23,7 +23,9 @@
     "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\"",
     "db:migrate": "node dist/database/migrate.js",
     "db:seed:demo": "node dist/database/seed-demo.js",
-    "test:integration": "vitest run --config ./vitest.config.integration.ts"
+    "test:integration": "vitest run --config ./vitest.config.integration.ts",
+    "test:integration:quota": "vitest run --config ./vitest.config.integration.ts test/integration/redis-quota.integration-spec.ts",
+    "test:e2e:quota": "vitest run --config ./vitest.config.quota-e2e.ts"
   },
   "dependencies": {
     "@nestjs/authentication": "^1.0.0",
@@ -32,6 +34,7 @@
     "@nestjs/core": "^12.0.1",
     "@nestjs/platform-express": "^12.0.1",
     "@nestjs/typeorm": "^12.0.3",
+    "@redis/client": "5.8.2",
     "pg": "^8.23.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",

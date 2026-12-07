@@ -1,3 +1,4 @@
+import { RateLimitExempt } from '../rate-limit/rate-limit-exempt.decorator.js';
 import { Public } from '@nestjs/authentication';
 import {
   Controller,
@@ -7,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { IdentityReadinessService } from './identity-readiness.service.js';
 
+@RateLimitExempt()
 @Controller('ready')
 export class ReadinessController {
   constructor(private readonly readiness: IdentityReadinessService) {}

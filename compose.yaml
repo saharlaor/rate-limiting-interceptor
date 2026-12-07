@@ -44,6 +44,7 @@ services:
       POSTGRES_DB: rate_limiter
       POSTGRES_USER: rate_limiter
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or in your environment}
+      REDIS_URL: redis://redis:6379
       SESSION_ORIGIN: ${WEB_ORIGIN:-http://localhost:${WEB_PORT:-8080}}
       SESSION_ALLOW_HTTP: ${SESSION_ALLOW_HTTP:-true}
     depends_on:

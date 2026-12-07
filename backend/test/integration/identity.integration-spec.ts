@@ -1,3 +1,4 @@
+import { QUOTA_STORE } from '../../src/rate-limit/quota-store.js';
 import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { getDataSourceToken } from '@nestjs/typeorm';
@@ -24,7 +25,10 @@ describe('PostgreSQL identity', () => {
   async function createApp() {
     const module = await Test.createTestingModule({
       imports: [AppModule],
-    }).compile();
+    })
+      .overrideProvider(QUOTA_STORE)
+      .useValue({ admit: async () => ({ admitted: true, remaining: 99 }) })
+      .compile();
     const app = module.createNestApplication<INestApplication<App>>();
     apps.push(app);
     await app.init();

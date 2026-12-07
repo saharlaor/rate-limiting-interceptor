@@ -1,4 +1,9 @@
 import {
+  QUOTA_STORE,
+  type QuotaDecision,
+} from '../src/rate-limit/quota-store.js';
+import { RateLimitModule } from '../src/rate-limit/rate-limit.module.js';
+import {
   AuthenticationStorage,
   InMemorySessionStore,
   PasswordHasher,
@@ -20,6 +25,7 @@ describe('Identity HTTP', () => {
   const user = { id: 'user-id', email: 'user@example.test', role: 'user' };
   const admin = { id: 'admin-id', email: 'admin@example.test', role: 'admin' };
   let app: INestApplication<App>;
+  const admit = vi.fn<(id: string) => Promise<QuotaDecision>>();
   const sessions = new InMemorySessionStore();
 
   beforeAll(async () => {
@@ -27,7 +33,11 @@ describe('Identity HTTP', () => {
     vi.stubEnv('SESSION_ALLOW_HTTP', 'true');
     const passwordHash = await hasher.hash(password);
     const accounts = [user, admin];
-    const module = await Test.createTestingModule({ imports: [IdentityModule] })
+    const module = await Test.createTestingModule({
+      imports: [IdentityModule, RateLimitModule],
+    })
+      .overrideProvider(QUOTA_STORE)
+      .useValue({ admit })
       .overrideProvider(getRepositoryToken(Account))
       .useValue({
         findOneBy: ({ email }: { email: string }) => {
@@ -53,6 +63,11 @@ describe('Identity HTTP', () => {
       .registerSource({ sessions: module.get(PostgresSessionStore) });
     app = module.createNestApplication();
     await app.init();
+  });
+
+  beforeEach(() => {
+    admit.mockReset();
+    admit.mockResolvedValue({ admitted: true, remaining: 99 });
   });
 
   afterAll(async () => {
@@ -90,8 +105,10 @@ describe('Identity HTTP', () => {
     await server
       .get('/limited')
       .set('Cookie', cookie)
-      .expect(200, { userId: user.id });
+      .expect(200, { userId: user.id })
+      .expect('x-count', '99');
     await server.get('/admin/check').set('Cookie', cookie).expect(403);
+    expect(admit).toHaveBeenCalledExactlyOnceWith(user.id);
     await server
       .post('/auth/sign-out')
       .set('Host', 'localhost:8080')
@@ -100,6 +117,17 @@ describe('Identity HTTP', () => {
       .expect(204)
       .expect('Set-Cookie', /Max-Age=0/);
     await server.get('/auth/me').set('Cookie', cookie).expect(401);
+  });
+
+  it('keeps authenticated exemptions available during a quota outage', async () => {
+    admit.mockRejectedValue(new Error('quota store unavailable'));
+    const response = await signIn(user.email).expect(200);
+    const cookie = response.get('Set-Cookie')?.[0]?.split(';')[0] ?? '';
+    const server = request(app.getHttpServer());
+    await server.get('/limited').set('Cookie', cookie).expect(503);
+    await server.get('/auth/me').set('Cookie', cookie).expect(200, user);
+    await server.get('/admin/check').set('Cookie', cookie).expect(403);
+    expect(admit).toHaveBeenCalledExactlyOnceWith(user.id);
   });
 
   it('preserves the cookie on failed revocation and allows a successful retry', async () => {
