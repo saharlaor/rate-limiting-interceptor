@@ -190,22 +190,27 @@ For Redis-only integration verification, use
 `npm --prefix backend run test:integration:quota` with the isolated Redis
 service running and `TEST_REDIS_PORT` exported.
 
-## Admin Reset usage
+## Admin quota controls
 
-Apply the backend migrations before serving this route. Bring all API replicas
-to this revision before accepting reset traffic so they can read zero usage
-stored with its original expiry. The
-`admin_operations` migration stores the globally unique operation ID, actor
-and target account IDs, action, original UTC window end, outcome, and creation
-and resolution times. The account references preserve the audit trail and
-prevent hard deletion of referenced accounts. Audit rows have no automatic
-retention cutoff.
+Apply the backend migrations before serving admin traffic. Deploy the same
+revision to every API replica before enabling grants. The existing usage keys
+and reset receipts remain readable. Older replicas do not enforce bonuses, so
+mixed-version traffic is unsupported.
+
+The `admin_operations` table records the globally unique operation ID, actor,
+target, action, original UTC window end, outcome, and creation and resolution
+times. Grants also record their amount. Foreign keys preserve audit references.
+Audit rows have no automatic retention cutoff. The grant migration can be
+reverted only while there are no grant rows. Its down migration fails if any
+grant rows exist, including pending and expired ones. If grants have been
+recorded, keep the expanded schema and roll forward with a compatible build
+that understands existing grants and their audit rows.
 
 ### HTTP contract
 
-These four endpoints require an authenticated admin session, are quota-exempt,
+These five endpoints require an authenticated admin session, are quota-exempt,
 and return `Cache-Control: no-store`, including on authorization and validation
-errors. The accounts GET, reset POST, and operation-status GET require
+errors. The accounts GET, both POSTs, and operation-status GET require
 `X-Expected-Admin-Id` with the UUID of the admin the client expects to be signed
 in. Missing or invalid values return `400`. If the authenticated admin differs
 from the expected admin, the server returns `403` with
@@ -215,12 +220,14 @@ The authenticated principal supplies the audit actor ID.
 - `GET /admin/accounts` returns `200` with `accounts`, `nextCursor`, `windowEnd`,
   and `sampledAt` (Unix milliseconds sampled by Redis in the same read).
   It pages by ascending UUID, with optional `after` and `limit` (1–50,
-  default 20). A quota snapshot failure returns `503`.
+  default 20). Each account has `used`, `bonus`, `effectiveQuota` (100 plus
+  the active bonus), and `remaining` (effective quota less usage, floored
+  at zero). A quota snapshot failure returns `503`.
 
 - `GET /admin/quota-window` returns `200` with
   `{"windowEnd":"2026-12-07T18:00:00.000Z"}`, using Redis time. It reads
   no audit records and changes no Redis or PostgreSQL state. Call it when
-  starting a new reset intent outside the dashboard.
+  starting a new quota action outside the dashboard.
 - `POST /admin/accounts/{targetId}/reset-usage` accepts a JSON body containing
   exactly `operationId` (UUID) and `windowEnd` (canonical UTC hour-end in
   `YYYY-MM-DDTHH:00:00.000Z` form). The target must be an existing account.
@@ -233,13 +240,25 @@ The authenticated principal supplies the audit actor ID.
   authentication may ignore the session cookie for a cross-origin write,
   yielding `401` before the route's same-origin guard runs. If authentication
   succeeds and the route guard rejects the headers, the response is `403`.
-  Both denials occur before any reset audit or quota changes.
+  Both denials occur before any admin audit or quota changes.
+- `POST /admin/accounts/{targetId}/add-extra-requests` accepts exactly
+  `operationId` (canonical lowercase UUID), `windowEnd` (canonical UTC hour-end
+  with a four-digit year from 0001 onwards), and `amount` (JSON integer from
+  1 to 1,000,000). The same origin, session and target rules apply. Each
+  account's combined bonus is capped at 1,000,000 for the window, keeping the
+  effective quota at or below 1,000,100. A grant adds capacity to the original
+  window without changing charged usage. A reset clears usage and preserves
+  active extras. Redis expires the bonus at the same UTC boundary as usage.
+  Repeating a grant requires the original actor, target, window, action,
+  operation ID and amount.
 - `GET /admin/operations/{operationId}` lets the originating admin inspect the
   PostgreSQL record without a Redis call. It returns `200` with the stored
   record or `404` if no record is visible to that actor.
 
-The POST and operation-status GET use this operation representation. The window runs from one
-hour before `windowEnd` up to that timestamp, exclusive.
+Both POSTs and the operation-status GET return the same discriminated operation
+shape. Reset uses `action: "reset_usage"` and omits `amount`. Grant uses
+`action: "add_extra_requests"` and includes the integer `amount` for every outcome.
+The window runs from one hour before `windowEnd` up to that timestamp, exclusive.
 
 ```json
 {
@@ -254,14 +273,14 @@ hour before `windowEnd` up to that timestamp, exclusive.
 }
 ```
 
-| POST status                | Meaning                                                                                                                                                                                                                                                                                                                 |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `200`                      | `applied`. Redis completed the reset and PostgreSQL recorded the outcome. Zero prior charges count as a successful no-op.                                                                                                                                                                                               |
-| `202`                      | `pending`. PostgreSQL confirmed a pending row and the outcome could not yet be verified in both stores.                                                                                                                                                                                                                 |
-| `409` with an operation    | `expired` means Redis proved the original window had elapsed before the sole dispatch could apply. `not_applied` means the request was proven to have stopped before handing off the reset command.                                                                                                                     |
-| `409` with a Nest error    | `Operation ID is already bound to another intent` means a reserved ID conflicts with the POST. `Requested window is not the current Redis quota window` means the server found no reservation for the ID and the requested window was past or future according to Redis. This POST did not reserve or dispatch a reset. |
-| `400`, `401`, `403`, `404` | Invalid input, missing or ignored session credentials, denied role or write headers, or missing target, respectively.                                                                                                                                                                                                   |
-| `503`                      | `Unable to verify admin operation`. The service could not verify the operation or prepare a confirmed pending record for dispatch. Inspect or retry with the original ID and window end.                                                                                                                                |
+| POST status                | Meaning                                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `200`                      | `applied`. Redis confirmed the action and PostgreSQL recorded the outcome. Zero prior charges count as a successful reset.                                                                                                                                                                                                                                                |
+| `202`                      | `pending`. PostgreSQL confirmed a pending row and the outcome could not yet be verified in both stores.                                                                                                                                                                                                                                                                   |
+| `409` with an operation    | `expired` means Redis proved the original window elapsed before dispatch could apply. `not_applied` means dispatch stopped before handing off the Redis command, or Redis rejected a grant for a future window. `cap_exceeded` means the grant would exceed the combined bonus cap and Redis left the bonus unchanged. Exact retries return that same recorded rejection. |
+| `409` with a Nest error    | The ID is already bound to a different intent, or the requested window is invalid for a new operation. Fresh resets require the current window at preflight. Grants reserve in PostgreSQL before calling Redis. Redis then records `expired` for a past window or `not_applied` for a future window.                                                                      |
+| `400`, `401`, `403`, `404` | Invalid input, missing or ignored session credentials, denied role or write headers, or missing target, respectively.                                                                                                                                                                                                                                                     |
+| `503`                      | `Unable to verify admin operation`. The service could not verify the operation or prepare a confirmed pending record for dispatch. Inspect or retry the exact original intent.                                                                                                                                                                                            |
 
 All GETs return `401` for missing credentials and `403` for a denied role.
 The status GET also returns `400` for invalid IDs and `503` when PostgreSQL
@@ -272,7 +291,8 @@ For example, after the window GET above, send the following JSON to
 `POST /admin/accounts/c0d486fb-568f-4783-8448-34dd9cea0a23/reset-usage`
 with `X-Expected-Admin-Id: 874abd1a-0bae-4d7e-9f64-a0e5060c60ef`.
 After a timeout, `503`, or `202`, any repeat POST uses the same URL, actor,
-and exact body, even if the current hour has changed.
+and exact body, even if the current hour has changed. For a grant, use
+`add-extra-requests` in the URL and include the original `amount` in the body.
 
 ```json
 {
@@ -289,10 +309,11 @@ and exact body, even if the current hour has changed.
    Logs named
    `admin_operation_unconfirmed` and `admin_operation_unavailable` carry the
    operation ID and phase. A missing row following a failed POST is a
-   point-in-time read. Keep the same ID and window end for that intent.
+   point-in-time read. Keep the same ID and exact payload for that intent.
 2. For a pending row, repeat the original POST using the original actor's
-   active admin session, expected-admin header, target, ID, and window end. This checks Redis for the bound
-   receipt and attempts to record its outcome in PostgreSQL. A duplicate
+   active admin session, expected-admin header, and exact original path and body.
+   This inspects the bound Redis receipt and attempts to record its outcome in
+   PostgreSQL without changing live quota. A duplicate
    racing the first request can return `202` while it finishes. Terminal
    duplicates return the stored result.
 3. Redis keeps the receipt for 24 hours from dispatch, so it can resolve a
@@ -300,11 +321,12 @@ and exact body, even if the current hour has changed.
    window. An absent receipt leaves the row pending, including after the
    hour ends. The same applies after receipt expiry or Redis data loss.
    Preserve the audit row and investigate with the operation ID. A new
-   operation ID requests a new reset and can clear newly charged usage.
+   operation ID requests a new change and may add further bonus to the same
+   window or clear newly charged usage.
 
 Only a request that receives confirmation of its own new SQL insert hands off
-a reset command. The service retries result recording and receipt reads up to
-three attempts and shares the limiter's Redis deadlines and reconnect
+a live command. The service retries result recording and receipt reads up to
+three attempts with bounded backoff and shares the limiter's Redis deadlines and reconnect
 behavior. Dashboard snapshots have their own lazy connection, deadline, and
 reconnect cooldown to the same Redis service. A service-wide outage can affect
 both connections. Existing pending rows are reconciled by evidence alone. If the
@@ -314,5 +336,13 @@ indefinitely. Successful confirmation attests to the observed Redis result
 and PostgreSQL record. Redis persistence and the existing Redis state-loss
 limits still apply.
 
-The remaining admin actions, background reconciliation, dashboard history and
-analytics, and the general Redis state-loss procedure are deferred.
+Grants use a separate Redis bonus key and a receipt bound to operation ID
+(the key), action, actor, target, window and amount. The grant script checks the
+Redis clock and cap within one evaluation. It writes the receipt before the
+bonus and removes the receipt if Redis rejects the bonus write. This requires
+the quota client's receipt cleanup permissions and the deployment's
+`noeviction` policy. Admission and the batched snapshot validate the same
+bonus encoding, including the absolute expiry of an active key.
+
+Base-limit editing, pause/resume, background reconciliation, request history,
+analytics, WebSockets, and Redis state-loss detection and recovery are deferred.

@@ -3,9 +3,12 @@ import type { RedisClientType } from '@redis/client';
 import {
   ADMIT_QUOTA_SCRIPT,
   DEFAULT_HOURLY_QUOTA,
+  MAX_WINDOW_BONUS,
+  bonusKey,
   SNAPSHOT_QUOTA_SCRIPT,
   quotaKey,
 } from './admit-quota.script.js';
+import { GRANT_QUOTA_SCRIPT, grantReceiptKey } from './grant-quota.script.js';
 import type { QuotaDecision, QuotaStore } from './quota-store.js';
 import {
   CURRENT_QUOTA_WINDOW_SCRIPT,
@@ -15,6 +18,13 @@ import {
 
 const DEADLINE_MS = 500;
 const RECONNECT_COOLDOWN_MS = 1000;
+
+interface GrantIdentity {
+  actorId: string;
+  targetId: string;
+  operationId: string;
+  amount: number;
+}
 
 interface Connection {
   ready: Promise<RedisClientType>;
@@ -126,7 +136,7 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
     return this.parseDecision(
       await this.quota.evaluate(
         ADMIT_QUOTA_SCRIPT,
-        [quotaKey(accountId)],
+        [quotaKey(accountId), bonusKey(accountId)],
         [String(DEFAULT_HOURLY_QUOTA)],
       ),
     );
@@ -135,10 +145,10 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
   async snapshot(accountIds: readonly string[]) {
     const reply = await this.snapshots.evaluate(
       SNAPSHOT_QUOTA_SCRIPT,
-      accountIds.map(quotaKey),
+      accountIds.flatMap((id) => [quotaKey(id), bonusKey(id)]),
       [],
     );
-    if (!Array.isArray(reply) || reply.length !== accountIds.length + 2) {
+    if (!Array.isArray(reply) || reply.length !== accountIds.length * 2 + 2) {
       throw new Error('Invalid quota Redis snapshot');
     }
     const [end, sampledAt, ...counters]: unknown[] = reply;
@@ -151,20 +161,29 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
     ) {
       throw new Error('Invalid quota Redis snapshot time');
     }
-    return {
-      windowEnd,
-      sampledAt,
-      used: counters.map((used) => {
-        if (
-          typeof used !== 'number' ||
-          !Number.isSafeInteger(used) ||
-          used < 0
-        ) {
-          throw new Error('Invalid quota Redis usage');
-        }
-        return used;
-      }),
-    };
+    const used: number[] = [];
+    const bonus: number[] = [];
+    for (let index = 0; index < counters.length; index += 2) {
+      const [count, extra] = [counters[index], counters[index + 1]];
+      if (
+        typeof count !== 'number' ||
+        !Number.isSafeInteger(count) ||
+        count < 0
+      ) {
+        throw new Error('Invalid quota Redis usage');
+      }
+      if (
+        typeof extra !== 'number' ||
+        !Number.isInteger(extra) ||
+        extra < 0 ||
+        extra > MAX_WINDOW_BONUS
+      ) {
+        throw new Error('Invalid quota Redis bonus');
+      }
+      used.push(count);
+      bonus.push(extra);
+    }
+    return { windowEnd, sampledAt, used, bonus };
   }
 
   async currentWindowEnd(): Promise<number> {
@@ -238,6 +257,54 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
     );
   }
 
+  async addExtraRequests(intent: GrantIdentity, windowEnd: number) {
+    let dispatched = false;
+    try {
+      const result = await this.evaluateGrant(
+        intent,
+        windowEnd,
+        'apply',
+        () => {
+          dispatched = true;
+        },
+      );
+      if (result !== null) return result;
+      throw new Error('Missing quota grant outcome');
+    } catch (error) {
+      if (!dispatched) return 'not_applied' as const;
+      throw error;
+    }
+  }
+
+  extraRequestsReceipt(intent: GrantIdentity, windowEnd: number) {
+    return this.evaluateGrant(intent, windowEnd, 'inspect');
+  }
+
+  private async evaluateGrant(
+    intent: GrantIdentity,
+    windowEnd: number,
+    mode: 'apply' | 'inspect',
+    onDispatch?: () => void,
+  ) {
+    const { targetId, actorId, operationId, amount } = intent;
+    const reply = await this.quota.evaluate(
+      GRANT_QUOTA_SCRIPT,
+      [bonusKey(targetId), grantReceiptKey(operationId)],
+      [actorId, targetId, String(windowEnd), String(amount), mode],
+      onDispatch,
+    );
+    if (
+      reply === 'applied' ||
+      reply === 'expired' ||
+      reply === 'cap_exceeded' ||
+      reply === 'not_applied' ||
+      reply === null
+    ) {
+      return reply;
+    }
+    throw new Error('Invalid quota grant reply');
+  }
+
   onModuleDestroy(): void {
     this.quota.close();
     this.snapshots.close();
@@ -261,7 +328,7 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
         typeof remaining === 'number' &&
         Number.isInteger(remaining) &&
         remaining >= 0 &&
-        remaining < DEFAULT_HOURLY_QUOTA &&
+        remaining < DEFAULT_HOURLY_QUOTA + MAX_WINDOW_BONUS &&
         retryAfter === 0
       ) {
         return { admitted: true, remaining };

@@ -2,8 +2,14 @@ import { createClient, type RedisClientType } from '@redis/client';
 import { randomUUID } from 'node:crypto';
 import {
   ADMIT_QUOTA_SCRIPT,
+  MAX_WINDOW_BONUS,
+  bonusKey,
   quotaKey,
 } from '../../src/rate-limit/admit-quota.script.js';
+import {
+  GRANT_QUOTA_SCRIPT,
+  grantReceiptKey,
+} from '../../src/rate-limit/grant-quota.script.js';
 import { RedisQuotaStore } from '../../src/rate-limit/redis-quota.store.js';
 import {
   RESET_QUOTA_SCRIPT,
@@ -20,6 +26,9 @@ describe('Redis quota admission', () => {
   const resetOperations = Array.from({ length: 4 }, () => randomUUID());
   const snapshotAccounts = Array.from({ length: 4 }, () => randomUUID());
   const snapshotOperation = randomUUID();
+  const bonusAccounts = [randomUUID(), randomUUID()];
+  const grantIds = Array.from({ length: 4 }, () => randomUUID());
+  const bonusReset = randomUUID();
   let redis: RedisClientType;
 
   beforeAll(async () => {
@@ -38,8 +47,17 @@ describe('Redis quota admission', () => {
     try {
       if (redis?.isReady)
         await redis.del([
-          ...[...accounts, ...resetAccounts, ...snapshotAccounts].map(quotaKey),
-          ...[...resetOperations, snapshotOperation].map(resetReceiptKey),
+          ...[
+            ...accounts,
+            ...resetAccounts,
+            ...snapshotAccounts,
+            ...bonusAccounts,
+          ].map(quotaKey),
+          ...[...resetOperations, snapshotOperation, bonusReset].map(
+            resetReceiptKey,
+          ),
+          ...bonusAccounts.map(bonusKey),
+          ...grantIds.map(grantReceiptKey),
         ]);
     } finally {
       if (redis?.isOpen) redis.destroy();
@@ -59,6 +77,7 @@ describe('Redis quota admission', () => {
           windowEnd,
           sampledAt: expect.any(Number),
           used: [0, 1, 1, 0],
+          bonus: [0, 0, 0, 0],
         });
         expect(
           await stores[0].resetUsage(reset, snapshotOperation, windowEnd),
@@ -67,6 +86,7 @@ describe('Redis quota admission', () => {
           windowEnd,
           sampledAt: expect.any(Number),
           used: [0, 1, 0, 0],
+          bonus: [0, 0, 0, 0],
         });
         expect(await redis.mGet(snapshotAccounts.map(quotaKey))).toEqual([
           null,
@@ -134,7 +154,7 @@ describe('Redis quota admission', () => {
       redis.eval(
         ADMIT_QUOTA_SCRIPT.replace("redis.call('TIME')", '{ARGV[2], ARGV[3]}'),
         {
-          keys: [key],
+          keys: [key, bonusKey(accounts[2])],
           arguments: [
             '1',
             String(Math.floor(ms / 1000)),
@@ -208,5 +228,120 @@ describe('Redis quota admission', () => {
     expect(await evalAt(boundary, overdue, 'apply')).toBe('expired');
     expect(await evalAt(boundary, overdue, 'inspect')).toBe('expired');
     expect(await redis.get(key)).toBe(`${boundary + hour}:12`);
+  });
+  it('grants up to the cap, preserves usage and shares capacity across stores and reset', async () => {
+    const [targetId, other] = bonusAccounts;
+    const [first, second] = stores;
+    const windowEnd = await first.currentWindowEnd();
+    const grant = {
+      operationId: grantIds[0],
+      actorId: randomUUID(),
+      targetId,
+      amount: MAX_WINDOW_BONUS,
+    };
+    const capped = { ...grant, operationId: grantIds[1], amount: 1 };
+    await expect(first.admit(targetId)).resolves.toEqual({
+      admitted: true,
+      remaining: 99,
+    });
+    await expect(
+      second.extraRequestsReceipt(grant, windowEnd),
+    ).resolves.toBeNull();
+    expect(await redis.exists(bonusKey(targetId))).toBe(0);
+    await expect(first.addExtraRequests(grant, windowEnd)).resolves.toBe(
+      'applied',
+    );
+    expect(await redis.get(quotaKey(targetId))).toBe(windowEnd + ':1');
+    expect(await redis.pExpireTime(bonusKey(targetId))).toBe(windowEnd);
+    await expect(second.extraRequestsReceipt(grant, windowEnd)).resolves.toBe(
+      'applied',
+    );
+    await expect(
+      second.extraRequestsReceipt({ ...grant, amount: 1 }, windowEnd),
+    ).rejects.toThrow('Invalid grant receipt');
+    await expect(second.addExtraRequests(grant, windowEnd)).resolves.toBe(
+      'applied',
+    );
+    await expect(first.addExtraRequests(capped, windowEnd)).resolves.toBe(
+      'cap_exceeded',
+    );
+    await expect(second.extraRequestsReceipt(capped, windowEnd)).resolves.toBe(
+      'cap_exceeded',
+    );
+    await expect(second.addExtraRequests(capped, windowEnd)).resolves.toBe(
+      'cap_exceeded',
+    );
+    await expect(second.snapshot([targetId, other])).resolves.toMatchObject({
+      used: [1, 0],
+      bonus: [MAX_WINDOW_BONUS, 0],
+    });
+    await expect(second.admit(targetId)).resolves.toEqual({
+      admitted: true,
+      remaining: MAX_WINDOW_BONUS + 98,
+    });
+    await expect(
+      first.resetUsage(targetId, bonusReset, windowEnd),
+    ).resolves.toBe('applied');
+    await expect(second.snapshot([targetId, other])).resolves.toMatchObject({
+      used: [0, 0],
+      bonus: [MAX_WINDOW_BONUS, 0],
+    });
+
+    await redis.set(bonusKey(other), windowEnd + ':5');
+    await expect(first.admit(other)).rejects.toThrow(
+      'Invalid quota bonus expiry',
+    );
+    await expect(second.snapshot([other])).rejects.toThrow(
+      'Invalid quota bonus expiry',
+    );
+    expect(await redis.exists(quotaKey(other))).toBe(0);
+  });
+
+  it('does not grant in a later window, even when there is no prior receipt', async () => {
+    const [targetId] = bonusAccounts;
+    const [first, second] = stores;
+    const currentEnd = await first.currentWindowEnd();
+    const grant = {
+      operationId: grantIds[2],
+      actorId: randomUUID(),
+      targetId,
+      amount: 1,
+    };
+    const original = await redis.get(bonusKey(targetId));
+    await expect(
+      first.extraRequestsReceipt(grant, currentEnd - hour),
+    ).resolves.toBeNull();
+    await expect(
+      first.addExtraRequests(grant, currentEnd - hour),
+    ).resolves.toBe('expired');
+    await expect(
+      second.extraRequestsReceipt(grant, currentEnd - hour),
+    ).resolves.toBe('expired');
+    expect(await redis.get(bonusKey(targetId))).toBe(original);
+  });
+
+  it('removes the applied receipt if Redis rejects the bonus write', async () => {
+    const [, targetId] = bonusAccounts;
+    const key = bonusKey(targetId);
+    await redis.del(key);
+    const operationId = grantIds[3];
+    const actorId = randomUUID();
+    const windowEnd = await stores[0].currentWindowEnd();
+    // An invalid SET option makes the real Redis command fail after receipt creation.
+    const script = GRANT_QUOTA_SCRIPT.replace(
+      "'PXAT', ARGV[3]",
+      "'INVALID', ARGV[3]",
+    );
+    expect(script).not.toBe(GRANT_QUOTA_SCRIPT);
+    await expect(
+      redis.eval(script, {
+        keys: [key, grantReceiptKey(operationId)],
+        arguments: [actorId, targetId, String(windowEnd), '1', 'apply'],
+      }),
+    ).rejects.toThrow(/syntax error/i);
+    expect(await redis.mGet([key, grantReceiptKey(operationId)])).toEqual([
+      null,
+      null,
+    ]);
   });
 });

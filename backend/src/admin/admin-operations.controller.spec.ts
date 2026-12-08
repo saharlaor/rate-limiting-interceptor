@@ -45,9 +45,9 @@ describe('AdminOperationsController session binding', () => {
     expect(() => controller.accounts(admin, otherAdmin, { limit: 20 })).toThrow(
       ForbiddenException,
     );
-    expect(() =>
+    await expect(
       controller.status(admin, otherAdmin, body.operationId),
-    ).toThrow(ForbiddenException);
+    ).rejects.toThrow(ForbiddenException);
     await expect(
       controller.reset(admin, otherAdmin, targetId, body, response),
     ).rejects.toMatchObject({

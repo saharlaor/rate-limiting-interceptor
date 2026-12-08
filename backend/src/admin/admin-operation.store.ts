@@ -8,23 +8,45 @@ interface OperationIdentity {
   targetId: string;
 }
 
-export interface AdminIntent extends OperationIdentity {
+interface WindowIntent extends OperationIdentity {
   readonly windowEnd: string;
 }
 
+export type GrantIntent = WindowIntent & { amount: number };
+
+export type AdminIntent = WindowIntent &
+  (
+    | { action?: 'reset_usage'; amount?: never }
+    | { action: 'add_extra_requests'; amount: number }
+  );
+
 export type ResetOutcome = 'applied' | 'expired' | 'not_applied';
 
-export interface AdminOperation extends OperationIdentity {
-  action: 'reset_usage';
+export type GrantOutcome = ResetOutcome | 'cap_exceeded';
+
+export interface OperationRecord extends OperationIdentity {
   windowEnd: Date;
-  outcome: 'pending' | ResetOutcome;
   createdAt: Date;
   resolvedAt: Date | null;
 }
 
+export type AdminOperation = OperationRecord &
+  (
+    | {
+        action: 'reset_usage';
+        amount?: null;
+        outcome: 'pending' | ResetOutcome;
+      }
+    | {
+        action: 'add_extra_requests';
+        amount: number;
+        outcome: 'pending' | GrantOutcome;
+      }
+  );
+
 const columns = `
   operation_id AS "operationId", actor_id AS "actorId", target_id AS "targetId",
-  action, window_end AS "windowEnd", outcome, created_at AS "createdAt",
+  action, amount, window_end AS "windowEnd", outcome, created_at AS "createdAt",
   resolved_at AS "resolvedAt"
 `;
 
@@ -53,18 +75,25 @@ export class AdminOperationStore {
 
   async insert(intent: AdminIntent): Promise<AdminOperation | null> {
     const [row] = await this.database.query<AdminOperation[]>(
-      `INSERT INTO admin_operations (operation_id, actor_id, target_id, action, window_end)
-       VALUES ($1, $2, $3, 'reset_usage', $4)
+      `INSERT INTO admin_operations (operation_id, actor_id, target_id, action, window_end, amount)
+       VALUES ($1, $2, $3, $4, $5, $6)
        ON CONFLICT (operation_id) DO NOTHING
        RETURNING ${columns}`,
-      [intent.operationId, intent.actorId, intent.targetId, intent.windowEnd],
+      [
+        intent.operationId,
+        intent.actorId,
+        intent.targetId,
+        intent.action ?? 'reset_usage',
+        intent.windowEnd,
+        intent.amount ?? null,
+      ],
     );
     return row ?? null;
   }
 
   async resolve(
     operationId: string,
-    outcome: ResetOutcome,
+    outcome: GrantOutcome,
   ): Promise<AdminOperation> {
     // The guarded update makes retries safe after an ambiguous SQL response.
     // The CTE also makes TypeORM return SELECT rows consistently.

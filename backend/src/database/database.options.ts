@@ -4,6 +4,8 @@ import { Session } from '../identity/session.entity.js';
 import { CreateIdentity1796515200000 } from './migrations/1796515200000-create-identity.js';
 import { CreateAdminOperations1796601600000 } from './migrations/1796601600000-create-admin-operations.js';
 
+import { AddExtraRequests1796688000000 } from './migrations/1796688000000-add-extra-requests.js';
+
 export function databaseOptions(): PostgresConnectionOptions {
   return {
     type: 'postgres',
@@ -16,6 +18,7 @@ export function databaseOptions(): PostgresConnectionOptions {
     migrations: [
       CreateIdentity1796515200000,
       CreateAdminOperations1796601600000,
+      AddExtraRequests1796688000000,
     ],
     synchronize: false,
     migrationsRun: false,

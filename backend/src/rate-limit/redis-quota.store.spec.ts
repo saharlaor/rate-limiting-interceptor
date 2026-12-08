@@ -30,18 +30,20 @@ describe('RedisQuotaStore', () => {
   });
 
   it('reads the entire page using one Redis evaluation and retains zero usage', async () => {
-    client.eval.mockResolvedValue([3_600_000, 1, 0, 91, 0]);
+    client.eval.mockResolvedValue([3_600_000, 1, 0, 5, 91, 0, 0, 50]);
     await expect(store.snapshot(['a', 'b', 'c'])).resolves.toEqual({
       windowEnd: 3_600_000,
       sampledAt: 1,
       used: [0, 91, 0],
+      bonus: [5, 0, 50],
     });
     expect(client.eval).toHaveBeenCalledExactlyOnceWith(
       expect.stringContaining("redis.call('TIME')"),
       {
-        keys: ['a', 'b', 'c'].map(
-          (id) => 'rate-limiting-interceptor:quota:v1:' + id,
-        ),
+        keys: ['a', 'b', 'c'].flatMap((id) => [
+          'rate-limiting-interceptor:quota:v1:' + id,
+          'rate-limiting-interceptor:quota-bonus:v1:' + id,
+        ]),
         arguments: [],
       },
     );
@@ -55,6 +57,24 @@ describe('RedisQuotaStore', () => {
       );
       await expect(store.snapshot(['a'])).rejects.toThrow(
         'Invalid quota Redis',
+      );
+    },
+  );
+
+  it('accepts remaining capacity above the base limit', async () => {
+    client.eval.mockResolvedValue([1, 124, 3_600_000, 0]);
+    await expect(store.admit('account')).resolves.toEqual({
+      admitted: true,
+      remaining: 124,
+    });
+  });
+
+  it.each([-1, 1.5, 1_000_001, '25'])(
+    'rejects invalid Redis bonus %j',
+    async (bonus) => {
+      client.eval.mockResolvedValue([3_600_000, 1, 2, bonus]);
+      await expect(store.snapshot(['account'])).rejects.toThrow(
+        'Invalid quota Redis bonus',
       );
     },
   );
@@ -173,7 +193,7 @@ describe('RedisQuotaStore', () => {
     await vi.advanceTimersByTimeAsync(1000);
     const replacement = {
       ...reader,
-      eval: vi.fn().mockResolvedValue([3_600_000, 1, 1]),
+      eval: vi.fn().mockResolvedValue([3_600_000, 1, 1, 0]),
       destroy: vi.fn(),
     };
     createClient.mockReturnValueOnce(replacement);
@@ -181,6 +201,7 @@ describe('RedisQuotaStore', () => {
       windowEnd: 3_600_000,
       sampledAt: 1,
       used: [1],
+      bonus: [0],
     });
     store.onModuleDestroy();
     expect(replacement.destroy).toHaveBeenCalledTimes(1);

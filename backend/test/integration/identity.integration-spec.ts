@@ -206,4 +206,51 @@ describe('PostgreSQL identity', () => {
       );
     }
   });
+  it('rejects malformed grant and reset audit rows at the database boundary', async () => {
+    const accounts = database.getRepository(Account);
+    const actor = await accounts.findOneByOrFail({ role: 'admin' });
+    const operationId = randomUUID();
+    const insert = (
+      action: string,
+      amount: number | null,
+      outcome = 'pending',
+    ) =>
+      database.query(
+        `INSERT INTO admin_operations
+         (operation_id, actor_id, target_id, action, window_end, amount, outcome, resolved_at)
+       VALUES ($1, $2, $2, $3, '2026-12-07T01:00:00.000Z', $4, $5,
+         CASE WHEN $5 = 'pending' THEN NULL ELSE now() END)`,
+        [operationId, actor.id, action, amount, outcome],
+      );
+    try {
+      for (const amount of [null, 0, -1, 1_000_001]) {
+        await expect(
+          insert('add_extra_requests', amount),
+        ).rejects.toMatchObject({
+          constraint: 'admin_operations_action_amount',
+        });
+      }
+      await expect(insert('reset_usage', 1)).rejects.toMatchObject({
+        constraint: 'admin_operations_action_amount',
+      });
+      await expect(
+        insert('reset_usage', null, 'cap_exceeded'),
+      ).rejects.toMatchObject({
+        constraint: 'admin_operations_action_amount',
+      });
+      await insert('add_extra_requests', 1_000_000, 'cap_exceeded');
+      await expect(
+        new AdminOperationStore(database).find(operationId, actor.id),
+      ).resolves.toMatchObject({
+        action: 'add_extra_requests',
+        amount: 1_000_000,
+        outcome: 'cap_exceeded',
+      });
+    } finally {
+      await database.query(
+        'DELETE FROM admin_operations WHERE operation_id = $1',
+        [operationId],
+      );
+    }
+  });
 });

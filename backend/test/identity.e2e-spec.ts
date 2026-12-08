@@ -257,13 +257,16 @@ describe('Identity HTTP', () => {
       windowEnd: Date.parse(windowEnd),
       sampledAt: Date.parse(windowEnd) - 1000,
       used: [95],
+      bonus: [25],
     });
     await list('?limit=1')
       .set('Cookie', adminCookie)
       .set(expectedAdmin, admin.id)
       .expect('Cache-Control', 'no-store')
       .expect(200, {
-        accounts: [{ ...first, used: 95, remaining: 5, effectiveQuota: 100 }],
+        accounts: [
+          { ...first, used: 95, bonus: 25, remaining: 30, effectiveQuota: 125 },
+        ],
         nextCursor: first.id,
         windowEnd,
         sampledAt: Date.parse(windowEnd) - 1000,
@@ -282,12 +285,15 @@ describe('Identity HTTP', () => {
       windowEnd: Date.parse(windowEnd),
       sampledAt: Date.parse(windowEnd) - 1000,
       used: [0],
+      bonus: [0],
     });
     await list('?after=' + first.id)
       .set('Cookie', adminCookie)
       .set(expectedAdmin, admin.id)
       .expect(200, {
-        accounts: [{ ...second, used: 0, remaining: 100, effectiveQuota: 100 }],
+        accounts: [
+          { ...second, used: 0, bonus: 0, remaining: 100, effectiveQuota: 100 },
+        ],
         nextCursor: null,
         windowEnd,
         sampledAt: Date.parse(windowEnd) - 1000,
@@ -477,6 +483,103 @@ describe('Identity HTTP', () => {
         message: 'Operation ID is already bound to another intent',
         error: 'Conflict',
       });
+    expect(admit).not.toHaveBeenCalled();
+  });
+  it('protects the grant POST, validates the exact body, and returns owner-scoped typed status', async () => {
+    vi.resetAllMocks();
+    const server = request(app.getHttpServer());
+    const adminCookie =
+      (await signIn(admin.email)).get('Set-Cookie')?.[0] ?? '';
+    const userCookie = (await signIn(user.email)).get('Set-Cookie')?.[0] ?? '';
+    const otherCookie =
+      (await signIn(otherAdmin.email)).get('Set-Cookie')?.[0] ?? '';
+    const body = {
+      operationId: '62dbcb2b-b1ac-450f-8db4-5cf9f2121cf2',
+      windowEnd: '2026-12-07T18:00:00.000Z',
+      amount: 25,
+    };
+    const grant = (payload: object = body) =>
+      server
+        .post('/admin/accounts/' + user.id + '/add-extra-requests')
+        .set(expectedAdmin, admin.id)
+        .send(payload)
+        .expect('Cache-Control', 'no-store');
+
+    await grant().expect(401);
+    await grant().set('Cookie', userCookie).expect(403);
+    await grant()
+      .set('Cookie', otherCookie)
+      .expect(403)
+      .expect(({ body }) => expect(body.code).toBe('ADMIN_ID_MISMATCH'));
+    await grant()
+      .set('Cookie', adminCookie)
+      .set('Origin', origin)
+      .set('Sec-Fetch-Site', 'cross-site')
+      .expect(403);
+    for (const patch of [
+      { amount: 0 },
+      { amount: -1 },
+      { amount: 1.5 },
+      { amount: '1' },
+      { amount: 1_000_001 },
+      { amount: undefined },
+      { operationId: body.operationId.toUpperCase() },
+      { operationId: 'bad' },
+      { windowEnd: '2026-12-07T18:01:00.000Z' },
+      { windowEnd: '2026-02-30T18:00:00.000Z' },
+      { action: 'reset_usage' },
+    ]) {
+      await grant({ ...body, ...patch })
+        .set('Cookie', adminCookie)
+        .expect(400);
+    }
+    expect(audit.find).not.toHaveBeenCalled();
+
+    const record = {
+      ...body,
+      windowEnd: new Date(body.windowEnd),
+      actorId: admin.id,
+      targetId: user.id,
+      action: 'add_extra_requests' as const,
+      outcome: 'cap_exceeded' as const,
+      createdAt: new Date(0),
+      resolvedAt: new Date(1),
+    };
+    audit.find.mockResolvedValueOnce(record);
+    await grant()
+      .set('Cookie', adminCookie)
+      .expect(409)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          action: record.action,
+          amount: 25,
+          outcome: 'cap_exceeded',
+        }),
+      );
+    audit.find.mockResolvedValueOnce(record).mockResolvedValueOnce(null);
+    const status = () =>
+      server
+        .get('/admin/operations/' + record.operationId)
+        .expect('Cache-Control', 'no-store');
+    await status()
+      .set('Cookie', adminCookie)
+      .set(expectedAdmin, admin.id)
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          action: record.action,
+          amount: 25,
+          outcome: 'cap_exceeded',
+        }),
+      );
+    await status()
+      .set('Cookie', otherCookie)
+      .set(expectedAdmin, otherAdmin.id)
+      .expect(404);
+    expect(audit.find).toHaveBeenLastCalledWith(
+      record.operationId,
+      otherAdmin.id,
+    );
     expect(admit).not.toHaveBeenCalled();
   });
 });

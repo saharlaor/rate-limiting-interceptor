@@ -1,5 +1,6 @@
 import { AdminOperationStore } from '../src/admin/admin-operation.store.js';
 import { RedisQuotaStore } from '../src/rate-limit/redis-quota.store.js';
+import { grantReceiptKey } from '../src/rate-limit/grant-quota.script.js';
 import { resetReceiptKey } from '../src/rate-limit/reset-quota.script.js';
 import { PasswordHasher } from '@nestjs/authentication';
 import type { INestApplication } from '@nestjs/common';
@@ -13,17 +14,20 @@ import { AppModule } from '../src/app.module.js';
 import { databaseOptions } from '../src/database/database.options.js';
 import { Account } from '../src/identity/account.entity.js';
 import { IdentityController } from '../src/identity/identity.controller.js';
-import { quotaKey } from '../src/rate-limit/admit-quota.script.js';
+import { bonusKey, quotaKey } from '../src/rate-limit/admit-quota.script.js';
 import { QUOTA_STORE, type QuotaStore } from '../src/rate-limit/quota-store.js';
 import { quotaTestRedisUrl } from './fixtures/quota-test-redis.js';
 
 describe('Shared account quota over HTTP', () => {
   const password = 'quota fixture password';
-  const accounts = (['user', 'user', 'admin', 'user'] as const).map((role) => {
-    const id = randomUUID();
-    return { id, email: `${id}@example.test`, role };
-  });
-  const resetIds = [randomUUID(), randomUUID(), randomUUID()];
+  const accounts = (['user', 'user', 'admin', 'user', 'admin'] as const).map(
+    (role) => {
+      const id = randomUUID();
+      return { id, email: `${id}@example.test`, role };
+    },
+  );
+  const resetIds = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const grantIds = [randomUUID(), randomUUID(), randomUUID()];
   const apps: INestApplication<App>[] = [];
   let database: DataSource;
   let redis: RedisClientType;
@@ -72,7 +76,7 @@ describe('Shared account quota over HTTP', () => {
         try {
           await database.query(
             'DELETE FROM admin_operations WHERE operation_id = ANY($1::uuid[])',
-            [resetIds],
+            [[...resetIds, ...grantIds]],
           );
           await database
             .getRepository(Account)
@@ -83,7 +87,8 @@ describe('Shared account quota over HTTP', () => {
       }
       if (redis?.isReady)
         await redis.del([
-          ...accounts.map(({ id }) => quotaKey(id)),
+          ...accounts.flatMap(({ id }) => [quotaKey(id), bonusKey(id)]),
+          ...grantIds.map(grantReceiptKey),
           ...resetIds.map(resetReceiptKey),
         ]);
     } finally {
@@ -283,5 +288,136 @@ describe('Shared account quota over HTTP', () => {
     }
     await reset(second, concurrentOperationId, freshTarget.id).expect(200);
     expect(await redis.exists(freshQuotaKey)).toBe(0);
+  });
+  it('recovers a live grant across apps and shares the extra capacity without changing usage', async () => {
+    const [, other, admin, target, otherAdmin] = accounts;
+    const [operationId, capId, expiredId] = grantIds;
+    const [first, second] = [await createApp(), await createApp()];
+    async function signIn(email: string) {
+      const response = await first
+        .post('/auth/sign-in')
+        .send({ email, password })
+        .expect(200);
+      return response.get('Set-Cookie')![0].split(';')[0];
+    }
+    const [adminCookie, otherAdminCookie, targetCookie, otherCookie] =
+      await Promise.all(
+        [admin, otherAdmin, target, other].map(({ email }) => signIn(email)),
+      );
+    const firstApp = apps[apps.length - 2];
+    const audit = firstApp.get(AdminOperationStore);
+    const quota = firstApp.get<RedisQuotaStore>(QUOTA_STORE);
+    const [seconds] = await redis.sendCommand<string[]>(['TIME']);
+    expect(3600 - (Number(seconds) % 3600)).toBeGreaterThan(30);
+    const end = await quota.currentWindowEnd();
+    const windowEnd = new Date(end).toISOString();
+    await redis.set(quotaKey(target.id), end + ':100', { PXAT: end });
+    await redis.del(quotaKey(other.id));
+    const body = { operationId, windowEnd, amount: 2 };
+    const grant = (server: typeof first, input = body) =>
+      server
+        .post('/admin/accounts/' + target.id + '/add-extra-requests')
+        .set('X-Expected-Admin-Id', admin.id)
+        .set('Cookie', adminCookie)
+        .send(input)
+        .expect('Cache-Control', 'no-store');
+    const resolve = vi
+      .spyOn(audit, 'resolve')
+      .mockRejectedValue(new Error('simulated SQL error'));
+    try {
+      await grant(first).expect(202);
+    } finally {
+      resolve.mockRestore();
+    }
+    expect(await redis.get(quotaKey(target.id))).toBe(end + ':100');
+    expect(await redis.get(bonusKey(target.id))).toBe(end + ':2');
+    await second
+      .get('/admin/operations/' + operationId)
+      .set('X-Expected-Admin-Id', otherAdmin.id)
+      .set('Cookie', otherAdminCookie)
+      .expect(404);
+    await grant(second, { ...body, amount: 3 }).expect(409);
+    await grant(second)
+      .expect(200)
+      .expect(({ body: payload }) =>
+        expect(payload).toMatchObject({
+          ...body,
+          action: 'add_extra_requests',
+          outcome: 'applied',
+        }),
+      );
+    const reset = (id: string) =>
+      second
+        .post('/admin/accounts/' + target.id + '/reset-usage')
+        .set('X-Expected-Admin-Id', admin.id)
+        .set('Cookie', adminCookie)
+        .send({ operationId: id, windowEnd });
+    await reset(operationId).expect(409);
+    const cap = { ...body, operationId: capId, amount: 1_000_000 };
+    for (const server of [first, second]) {
+      await grant(server, cap)
+        .expect(409)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({
+            outcome: 'cap_exceeded',
+            amount: cap.amount,
+          }),
+        );
+    }
+    await grant(second, {
+      ...body,
+      operationId: expiredId,
+      windowEnd: new Date(end - 3_600_000).toISOString(),
+    })
+      .expect(409)
+      .expect(({ body }) => expect(body.outcome).toBe('expired'));
+
+    const admitted = await Promise.all(
+      [first, second].map((server) =>
+        server.get('/limited').set('Cookie', targetCookie).expect(200),
+      ),
+    );
+    expect(
+      admitted
+        .map((response) => Number(response.get('x-count')))
+        .sort((a, b) => a - b),
+    ).toEqual([0, 1]);
+    await first
+      .get('/limited')
+      .set('Cookie', targetCookie)
+      .expect(429)
+      .expect('Retry-After', /^\d+$/);
+    await second
+      .get('/limited')
+      .set('Cookie', otherCookie)
+      .expect(200)
+      .expect('x-count', '99');
+    await reset(resetIds[3]).expect(200);
+    await grant(first, { ...body, operationId: resetIds[3] }).expect(409);
+    await second
+      .get('/admin/accounts')
+      .set('X-Expected-Admin-Id', admin.id)
+      .set('Cookie', adminCookie)
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body.accounts).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: target.id,
+              used: 0,
+              bonus: 2,
+              effectiveQuota: 102,
+              remaining: 102,
+            }),
+            expect.objectContaining({
+              id: other.id,
+              used: 1,
+              bonus: 0,
+              effectiveQuota: 100,
+              remaining: 99,
+            }),
+          ]),
+        ),
+      );
   });
 });

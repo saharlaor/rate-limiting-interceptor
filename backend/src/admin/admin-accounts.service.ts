@@ -27,21 +27,25 @@ export class AdminAccountsService {
       take: limit + 1,
     });
     const page = rows.slice(0, limit);
-    const { windowEnd, sampledAt, used } = await this.quota
+    const { windowEnd, sampledAt, used, bonus } = await this.quota
       .snapshot(page.map(({ id }) => id))
       .catch(() => {
         throw new ServiceUnavailableException('Unable to read current quota');
       });
 
     return {
-      accounts: page.map(({ id, email, role }, index) => ({
-        id,
-        email,
-        role,
-        used: used[index],
-        remaining: Math.max(0, DEFAULT_HOURLY_QUOTA - used[index]),
-        effectiveQuota: DEFAULT_HOURLY_QUOTA,
-      })),
+      accounts: page.map(({ id, email, role }, index) => {
+        const effectiveQuota = DEFAULT_HOURLY_QUOTA + bonus[index];
+        return {
+          id,
+          email,
+          role,
+          used: used[index],
+          bonus: bonus[index],
+          remaining: Math.max(0, effectiveQuota - used[index]),
+          effectiveQuota,
+        };
+      }),
       windowEnd: new Date(windowEnd).toISOString(),
       sampledAt,
       nextCursor: rows.length > limit ? page[limit - 1].id : null,

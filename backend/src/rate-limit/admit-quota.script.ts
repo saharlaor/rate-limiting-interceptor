@@ -1,7 +1,12 @@
 export const DEFAULT_HOURLY_QUOTA = 100;
+export const MAX_WINDOW_BONUS = 1_000_000;
 
 export function quotaKey(accountId: string): string {
   return `rate-limiting-interceptor:quota:v1:${accountId}`;
+}
+
+export function bonusKey(accountId: string): string {
+  return `rate-limiting-interceptor:quota-bonus:v1:${accountId}`;
 }
 
 export const QUOTA_WINDOW_LUA = `
@@ -25,12 +30,33 @@ if state then
 end
 `;
 
+export const READ_QUOTA_BONUS_LUA = `
+local bonus = 0
+local bonusState = redis.call('GET', bonusKey)
+if bonusState then
+  local savedEnd, savedBonus = string.match(bonusState, '^([1-9]%d*):([1-9]%d*)$')
+  if not savedEnd or tonumber(savedEnd) % 3600000 ~= 0 or tonumber(savedEnd) > windowEnd
+    or tonumber(savedBonus) > ${MAX_WINDOW_BONUS} then
+    return redis.error_reply('Invalid quota bonus')
+  end
+  if tonumber(savedEnd) == windowEnd then
+    if redis.call('PEXPIRETIME', bonusKey) ~= windowEnd then
+      return redis.error_reply('Invalid quota bonus expiry')
+    end
+    bonus = tonumber(savedBonus)
+  end
+end
+`;
+
 export const SNAPSHOT_QUOTA_SCRIPT = `
 ${QUOTA_WINDOW_LUA}
 local snapshot = {windowEnd, now}
-for _, key in ipairs(KEYS) do
+for index = 1, #KEYS, 2 do
+  local key, bonusKey = KEYS[index], KEYS[index + 1]
   ${READ_QUOTA_USAGE_LUA}
+  ${READ_QUOTA_BONUS_LUA}
   snapshot[#snapshot + 1] = used
+  snapshot[#snapshot + 1] = bonus
 end
 return snapshot
 `;
@@ -39,7 +65,9 @@ export const ADMIT_QUOTA_SCRIPT = `
 ${QUOTA_WINDOW_LUA}
 local key = KEYS[1]
 ${READ_QUOTA_USAGE_LUA}
-local limit = tonumber(ARGV[1])
+local bonusKey = KEYS[2]
+${READ_QUOTA_BONUS_LUA}
+local limit = tonumber(ARGV[1]) + bonus
 
 if used >= limit then
   return {0, 0, windowEnd, math.ceil((windowEnd - now) / 1000)}

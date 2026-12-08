@@ -32,6 +32,12 @@ describe('ResetUsageService', () => {
   const redis = {
     currentWindowEnd: vi.fn<() => Promise<number>>(),
     resetUsage: vi.fn<() => Promise<'applied' | 'expired' | 'not_applied'>>(),
+    addExtraRequests:
+      vi.fn<
+        () => Promise<'applied' | 'expired' | 'cap_exceeded' | 'not_applied'>
+      >(),
+    extraRequestsReceipt:
+      vi.fn<() => Promise<'applied' | 'expired' | 'cap_exceeded' | null>>(),
     resetReceipt: vi.fn<() => Promise<'applied' | 'expired' | null>>(),
   };
   const service = new ResetUsageService(audit, redis);
@@ -45,6 +51,67 @@ describe('ResetUsageService', () => {
     redis.currentWindowEnd.mockResolvedValue(pending.windowEnd.getTime());
     redis.resetUsage.mockResolvedValue('applied');
     redis.resetReceipt.mockResolvedValue(null);
+  });
+
+  it('reconciles a capped grant and rejects changed amounts and cross-action reuse', async () => {
+    const grant = { ...intent, amount: 25 };
+    const pendingGrant = {
+      ...pending,
+      action: 'add_extra_requests' as const,
+      amount: 25,
+      outcome: 'pending' as const,
+    };
+    const capped = {
+      ...pendingGrant,
+      outcome: 'cap_exceeded' as const,
+      resolvedAt: new Date(1),
+    };
+    audit.insert.mockResolvedValue(pendingGrant);
+    audit.resolve.mockResolvedValue(capped);
+    redis.addExtraRequests.mockRejectedValue(new Error('lost Redis response'));
+    redis.extraRequestsReceipt.mockResolvedValue('cap_exceeded');
+    await expect(service.addExtraRequests(grant)).resolves.toEqual(capped);
+
+    audit.find.mockResolvedValue(capped);
+    await expect(service.addExtraRequests(grant)).resolves.toEqual(capped);
+    await expect(
+      service.addExtraRequests({ ...grant, amount: 26 }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    await expect(service.reset(intent)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    audit.find.mockResolvedValue(pending);
+    await expect(service.addExtraRequests(grant)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(redis.addExtraRequests).toHaveBeenCalledTimes(1);
+    expect(redis.extraRequestsReceipt).toHaveBeenCalledTimes(1);
+    expect(redis.resetUsage).not.toHaveBeenCalled();
+    expect(redis.resetReceipt).not.toHaveBeenCalled();
+  });
+
+  it('uses no Redis command when the grant reservation is unconfirmed', async () => {
+    audit.insert.mockRejectedValue(new Error('lost SQL response'));
+    await expect(
+      service.addExtraRequests({ ...intent, amount: 25 }),
+    ).rejects.toMatchObject({ status: 503 });
+    expect(redis.currentWindowEnd).not.toHaveBeenCalled();
+    expect(redis.addExtraRequests).not.toHaveBeenCalled();
+    expect(redis.extraRequestsReceipt).not.toHaveBeenCalled();
+  });
+
+  it('does not dispatch an existing grant without a receipt', async () => {
+    audit.find.mockResolvedValue({
+      ...pending,
+      action: 'add_extra_requests',
+      amount: 25,
+    });
+    redis.extraRequestsReceipt.mockResolvedValue(null);
+    await expect(
+      service.addExtraRequests({ ...intent, amount: 25 }),
+    ).resolves.toMatchObject({ outcome: 'pending' });
+    expect(redis.addExtraRequests).not.toHaveBeenCalled();
+    expect(audit.resolve).not.toHaveBeenCalled();
   });
 
   it('never sends a mutation when the pending insert is unconfirmed', async () => {

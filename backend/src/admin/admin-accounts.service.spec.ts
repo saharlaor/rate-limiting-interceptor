@@ -13,7 +13,8 @@ describe('AdminAccountsService', () => {
     const snapshot = vi.fn().mockResolvedValue({
       windowEnd: Date.parse('2026-12-08T12:00:00.000Z'),
       sampledAt: 1,
-      used: [0],
+      used: [95],
+      bonus: [25],
     });
     const service = new AdminAccountsService({ find }, { snapshot });
 
@@ -23,9 +24,10 @@ describe('AdminAccountsService', () => {
           id: 'a',
           email: 'a@example.test',
           role: 'user',
-          used: 0,
-          remaining: 100,
-          effectiveQuota: 100,
+          used: 95,
+          bonus: 25,
+          remaining: 30,
+          effectiveQuota: 125,
         },
       ],
       nextCursor: 'a',
