@@ -8,6 +8,7 @@ import {
   SimpleGrid,
   Stack,
   Text,
+  TextInput,
   Title,
 } from '@mantine/core';
 import {
@@ -23,11 +24,14 @@ import {
   getAccounts,
   isCanonicalUuid,
   isHourEnd,
-  resolveReset,
+  isGrantAmount,
+  MAX_WINDOW_BONUS,
+  resolveOperation,
 } from './admin-api';
-import type { ResetIntent } from './admin-api';
+import type { AdminIntent } from './admin-api';
 
-const messages = {
+const resetMessages = {
+  cap_exceeded: 'The window bonus cap was reached',
   applied: 'Usage reset applied',
   pending:
     'Reset is pending. Check status or retry the same reset to reconcile it',
@@ -40,43 +44,84 @@ const messages = {
   'target-missing': 'The target account no longer exists',
 };
 
+const grantMessages: typeof resetMessages = {
+  applied: 'Extra requests applied',
+  pending:
+    'Grant is pending. Check status or retry the same grant to reconcile it',
+  expired: 'Grant expired before it applied',
+  not_applied: 'Grant was not applied',
+  cap_exceeded: 'Grant would exceed the window bonus cap',
+  conflict: 'Grant was rejected because its window or intent did not match',
+  unknown: 'Grant outcome is unknown. Check status or retry the same grant',
+  missing:
+    'No operation record is visible yet. Check again or retry the same grant',
+  'target-missing': 'The target account no longer exists',
+};
+
+function messagesFor(intent: AdminIntent) {
+  return intent.action === 'reset_usage' ? resetMessages : grantMessages;
+}
+
+const storagePrefix = 'quota-reset:';
+
+function hasOtherRecovery(key: string) {
+  try {
+    for (let index = 0; index < sessionStorage.length; index++) {
+      const other = sessionStorage.key(index);
+      if (other !== key && other?.startsWith(storagePrefix)) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 function utc(value: string) {
   return value.slice(0, 16).replace('T', ' ') + ' UTC';
 }
 
-interface SavedReset {
+interface SavedOperation {
   raw: string;
-  intent: ResetIntent;
+  intent: AdminIntent;
 }
 
-function restoreIntent(key: string): SavedReset | null | undefined {
+function restoreIntent(key: string): SavedOperation | null | undefined {
   try {
     const raw = sessionStorage.getItem(key);
     if (raw === null) return null;
-    const intent = JSON.parse(raw) as Partial<ResetIntent> | null;
+    const value: unknown = JSON.parse(raw);
+    if (typeof value !== 'object' || !value || Array.isArray(value)) return;
+    const record = value as Record<string, unknown>;
+    const { operationId, targetId, email, windowEnd, action, amount } = record;
     if (
-      intent &&
-      Object.keys(intent).length === 4 &&
-      isCanonicalUuid(intent.operationId) &&
-      isCanonicalUuid(intent.targetId) &&
-      typeof intent.email === 'string' &&
-      intent.email.length <= 254 &&
-      intent.email.trim() === intent.email &&
-      /^[^\s@]+@[^\s@]+$/.test(intent.email) &&
-      isHourEnd(intent.windowEnd)
+      !isCanonicalUuid(operationId) ||
+      !isCanonicalUuid(targetId) ||
+      typeof email !== 'string' ||
+      email.length > 254 ||
+      email.trim() !== email ||
+      !/^[^\s@]+@[^\s@]+$/.test(email) ||
+      !isHourEnd(windowEnd)
+    )
+      return;
+
+    const target = { operationId, targetId, email, windowEnd };
+    const size = Object.keys(record).length;
+    if (
+      (size === 4 && !Object.hasOwn(record, 'action')) ||
+      (size === 5 && action === 'reset_usage')
     ) {
-      return {
-        raw,
-        intent: {
-          operationId: intent.operationId,
-          targetId: intent.targetId,
-          email: intent.email,
-          windowEnd: intent.windowEnd,
-        },
-      };
+      return { raw, intent: { ...target, action: 'reset_usage' } };
+    }
+    if (
+      size === 6 &&
+      action === 'add_extra_requests' &&
+      !windowEnd.startsWith('0000-') &&
+      isGrantAmount(amount)
+    ) {
+      return { raw, intent: { ...target, action, amount } };
     }
   } catch {
-    // An unreadable recovery record must never be overwritten by a fresh reset.
+    // An unreadable recovery record must never be overwritten by a new operation.
   }
 }
 
@@ -99,16 +144,24 @@ export function AdminQuota(props: DashboardProps) {
 }
 
 function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
-  const storageKey = 'quota-reset:' + actorId;
-  const [savedReset, setSavedReset] = useState(() => restoreIntent(storageKey));
-  const intent = savedReset?.intent;
+  const storageKey = storagePrefix + actorId;
+  const [savedOperation, setSavedOperation] = useState(() =>
+    restoreIntent(storageKey),
+  );
+  const intent = savedOperation?.intent;
   const [confirmation, setConfirmation] = useState<Omit<
-    ResetIntent,
+    AdminIntent,
     'operationId'
   > | null>(null);
-  const [feedback, setFeedback] = useState(intent ? messages.unknown : '');
+  const [amountInput, setAmountInput] = useState('');
+  const grantAmount = /^[1-9][0-9]*$/.test(amountInput)
+    ? Number(amountInput)
+    : NaN;
+  const [feedback, setFeedback] = useState(
+    intent ? messagesFor(intent).unknown : '',
+  );
   const pendingRequest = useRef<AbortController | null>(null);
-  const [resetBusy, setResetBusy] = useState(false);
+  const [operationBusy, setOperationBusy] = useState(false);
   const active = useRef(false);
   const authBlocked = useRef(false);
   const [sessionError, setSessionError] = useState<AdminSessionError>();
@@ -168,25 +221,14 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
     (candidate.windowEnd <= expiredThrough || candidate.remainingMs() <= 0);
   const page = stale || snapshot.isError ? undefined : candidate;
 
-  const status = useQuery({
-    queryKey: [...adminQueries, 'operation', intent?.operationId],
-    queryFn: ({ signal }) => {
-      if (!intent) throw new Error('No saved reset');
-      return resolveReset(actorId, intent, 'status', signal);
-    },
-    enabled: false,
-    gcTime: 0,
-    retry: false,
-    networkMode: 'always',
-  });
-  const resetOperation = useMutation({
+  const adminOperation = useMutation({
     mutationFn: ({
-      reset,
+      intent,
       signal,
     }: {
-      reset: ResetIntent;
+      intent: AdminIntent;
       signal: AbortSignal;
-    }) => resolveReset(actorId, reset, 'submit', signal),
+    }) => resolveOperation(actorId, intent, 'submit', signal),
     gcTime: 0,
     retry: false,
     networkMode: 'always',
@@ -226,58 +268,73 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
     return () => clearTimeout(timer);
   }, [candidate, loading, refetch, rolloverAttempt, sessionError, stale]);
 
-  async function runReset(record: SavedReset, mode: 'submit' | 'status') {
+  async function runOperation(
+    record: SavedOperation,
+    mode: 'submit' | 'status',
+  ) {
     if (authBlocked.current || !active.current || pendingRequest.current)
       return;
     const current = restoreIntent(storageKey);
     if (current?.raw !== record.raw) {
-      setSavedReset(current);
+      setSavedOperation(current);
       return;
     }
     const request = new AbortController();
-    const reset = record.intent;
+    const operation = record.intent;
+    const messages = messagesFor(operation);
     pendingRequest.current = request;
-    setResetBusy(true);
+    setOperationBusy(true);
     try {
       const result =
         mode === 'submit'
-          ? await resetOperation.mutateAsync({ reset, signal: request.signal })
-          : ((await status.refetch({ throwOnError: true })).data ?? 'unknown');
+          ? await adminOperation.mutateAsync({
+              intent: operation,
+              signal: request.signal,
+            })
+          : await resolveOperation(
+              actorId,
+              operation,
+              'status',
+              request.signal,
+            );
       if (!active.current || request.signal.aborted) return;
       const saved = restoreIntent(storageKey);
       if (saved?.raw !== record.raw) {
-        setSavedReset(saved);
+        setSavedOperation(saved);
         return;
       }
-      setFeedback(messages[result] + ' for ' + reset.email + '.');
+      setFeedback(messages[result] + ' for ' + operation.email + '.');
       if (result === 'pending' || result === 'unknown' || result === 'missing')
         return;
       try {
         sessionStorage.removeItem(storageKey);
-        setSavedReset(null);
+        setSavedOperation(null);
       } catch {
         setFeedback(
-          messages[result] + '. The saved reset could not be cleared.',
+          messages[result] + '. The saved operation could not be cleared.',
         );
       }
 
-      // A read already in flight may have captured the quota before the reset.
+      // A read already in flight may have captured the quota before the operation.
       await client.cancelQueries({ queryKey: accountPages });
       if (active.current && !request.signal.aborted) refresh();
     } catch (error) {
       if (!active.current || request.signal.aborted) return;
       if (error instanceof AdminSessionError) blockSession(error);
-      else setFeedback(messages.unknown + ' for ' + reset.email + '.');
+      else setFeedback(messages.unknown + ' for ' + operation.email + '.');
     } finally {
       pendingRequest.current = null;
-      if (active.current) setResetBusy(false);
+      if (active.current) setOperationBusy(false);
     }
   }
 
-  function confirmReset() {
+  function confirmOperation() {
     if (
       !confirmation ||
-      savedReset !== null ||
+      savedOperation !== null ||
+      hasOtherRecovery(storageKey) ||
+      (confirmation.action === 'add_extra_requests' &&
+        !isGrantAmount(grantAmount)) ||
       pendingRequest.current ||
       authBlocked.current
     )
@@ -289,26 +346,30 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
       page.remainingMs() <= 0
     ) {
       setFeedback(
-        'The selected quota window ended. Review the new quota before resetting.',
+        'The selected quota window ended. Review the new quota before confirming this change.',
       );
       refresh();
       return;
     }
     const current = restoreIntent(storageKey);
     if (current !== null) {
-      setSavedReset(current);
+      setSavedOperation(current);
       return;
     }
     try {
-      const reset = { ...confirmation, operationId: crypto.randomUUID() };
-      const raw = JSON.stringify(reset);
-      const record = { raw, intent: reset };
+      const target = { ...confirmation, operationId: crypto.randomUUID() };
+      const intent: AdminIntent =
+        confirmation.action === 'add_extra_requests'
+          ? { ...target, action: confirmation.action, amount: grantAmount }
+          : { ...target, action: confirmation.action };
+      const raw = JSON.stringify(intent);
+      const record = { raw, intent };
       sessionStorage.setItem(storageKey, raw);
-      setSavedReset(record);
-      void runReset(record, 'submit');
+      setSavedOperation(record);
+      void runOperation(record, 'submit');
     } catch {
       setFeedback(
-        'Unable to save a reset for safe recovery. No reset was sent.',
+        'Unable to save the change for safe recovery. No change was sent.',
       );
     }
   }
@@ -327,7 +388,9 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
     );
   }
 
-  const resetDisabled = savedReset !== null || loading || resetBusy;
+  const otherRecovery = hasOtherRecovery(storageKey);
+  const changesDisabled =
+    savedOperation !== null || otherRecovery || loading || operationBusy;
   return (
     <Stack>
       <Group justify="space-between">
@@ -351,21 +414,30 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
           Unable to load current quota. Refresh quotas to try again.
         </Alert>
       )}
-      {savedReset === undefined && (
+      {savedOperation === undefined && (
         <Alert role="alert" color="red">
           Reset recovery storage is unavailable in this tab.
         </Alert>
       )}
-      {(feedback || resetBusy) && (
+      {otherRecovery && !savedOperation && (
+        <Alert role="alert" color="yellow">
+          Another admin has a saved operation in this tab. Sign in as that admin
+          to resolve it before making a new change.
+        </Alert>
+      )}
+      {(feedback || operationBusy) && (
         <Text component="output" aria-atomic="true">
-          {resetBusy ? 'Checking reset outcome…' : feedback}
+          {operationBusy ? 'Checking admin operation outcome…' : feedback}
         </Text>
       )}
-      {savedReset && intent && (
+      {savedOperation && intent && (
         <Paper withBorder p="md">
           <Stack gap="xs">
             <Text>
-              Reset for {intent.email} · {utc(intent.windowEnd)}
+              {intent.action === 'reset_usage'
+                ? 'Reset'
+                : `Grant ${intent.amount} extra requests`}{' '}
+              for {intent.email} · {utc(intent.windowEnd)}
             </Text>
             <Text size="sm" style={{ overflowWrap: 'anywhere' }}>
               Operation ID {intent.operationId}
@@ -373,17 +445,19 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
             <Group>
               <Button
                 variant="default"
-                disabled={resetBusy}
-                onClick={() => void runReset(savedReset, 'status')}
+                disabled={operationBusy}
+                onClick={() => void runOperation(savedOperation, 'status')}
               >
                 Check status
               </Button>
               <Button
                 variant="default"
-                disabled={resetBusy}
-                onClick={() => void runReset(savedReset, 'submit')}
+                disabled={operationBusy}
+                onClick={() => void runOperation(savedOperation, 'submit')}
               >
-                Retry same reset
+                {intent.action === 'reset_usage'
+                  ? 'Retry same reset'
+                  : 'Retry same grant'}
               </Button>
             </Group>
           </Stack>
@@ -432,22 +506,42 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
                       <Text>
                         {account.remaining} / {account.effectiveQuota} remaining
                       </Text>
-                      <Text>{percentage}% used</Text>
+                      <Text>{Number(percentage.toFixed(2))}% used</Text>
                     </Group>
-                    <Button
-                      variant="default"
-                      disabled={resetDisabled}
-                      aria-label={'Reset usage for ' + account.email}
-                      onClick={() =>
-                        setConfirmation({
-                          targetId: account.id,
-                          email: account.email,
-                          windowEnd: page.windowEnd,
-                        })
-                      }
-                    >
-                      Reset usage
-                    </Button>
+                    <Text size="sm">{account.bonus} extra requests</Text>
+                    <Group gap="xs">
+                      <Button
+                        variant="default"
+                        disabled={changesDisabled}
+                        aria-label={'Reset usage for ' + account.email}
+                        onClick={() =>
+                          setConfirmation({
+                            action: 'reset_usage',
+                            targetId: account.id,
+                            email: account.email,
+                            windowEnd: page.windowEnd,
+                          })
+                        }
+                      >
+                        Reset usage
+                      </Button>
+                      <Button
+                        variant="default"
+                        disabled={changesDisabled}
+                        aria-label={'Add extra requests for ' + account.email}
+                        onClick={() => {
+                          setAmountInput('');
+                          setConfirmation({
+                            action: 'add_extra_requests',
+                            targetId: account.id,
+                            email: account.email,
+                            windowEnd: page.windowEnd,
+                          });
+                        }}
+                      >
+                        Add extra requests
+                      </Button>
+                    </Group>
                   </Stack>
                 </Paper>
               );
@@ -482,14 +576,45 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
           confirmation !== null && page?.windowEnd === confirmation.windowEnd
         }
         onClose={() => setConfirmation(null)}
-        title="Reset usage"
+        closeButtonProps={{ 'aria-label': 'Close confirmation' }}
+        title={
+          confirmation?.action === 'add_extra_requests'
+            ? 'Add extra requests'
+            : 'Reset usage'
+        }
       >
         {confirmation && (
           <Stack>
-            <Text>
-              Clear charged usage for {confirmation.email} in the window ending{' '}
-              {utc(confirmation.windowEnd)}?
-            </Text>
+            {confirmation.action === 'reset_usage' ? (
+              <Text>
+                Clear charged usage for {confirmation.email} in the window
+                ending {utc(confirmation.windowEnd)}?
+              </Text>
+            ) : (
+              <>
+                <Text>
+                  Add requests for {confirmation.email} in the current window
+                  from{' '}
+                  {utc(
+                    new Date(
+                      Date.parse(confirmation.windowEnd) - 3_600_000,
+                    ).toISOString(),
+                  )}{' '}
+                  to {utc(confirmation.windowEnd)}. The extras expire at{' '}
+                  {utc(confirmation.windowEnd)}.
+                </Text>
+                <TextInput
+                  label="Extra requests"
+                  description={`Enter a whole number from 1 to ${MAX_WINDOW_BONUS.toLocaleString('en-US')}.`}
+                  inputMode="numeric"
+                  value={amountInput}
+                  onChange={(event) =>
+                    setAmountInput(event.currentTarget.value)
+                  }
+                  required
+                />
+              </>
+            )}
             <Group>
               <Button
                 variant="default"
@@ -498,8 +623,19 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
               >
                 Cancel
               </Button>
-              <Button color="red.9" onClick={confirmReset}>
-                Confirm reset
+              <Button
+                color={
+                  confirmation.action === 'reset_usage' ? 'red.9' : undefined
+                }
+                disabled={
+                  confirmation.action === 'add_extra_requests' &&
+                  !isGrantAmount(grantAmount)
+                }
+                onClick={confirmOperation}
+              >
+                {confirmation.action === 'reset_usage'
+                  ? 'Confirm reset'
+                  : 'Confirm extra requests'}
               </Button>
             </Group>
           </Stack>

@@ -2,6 +2,7 @@ import type { Account } from '../auth/auth-api';
 
 interface AccountQuota extends Account {
   used: number;
+  bonus: number;
   remaining: number;
   effectiveQuota: number;
 }
@@ -13,11 +14,27 @@ interface QuotaPage {
   nextCursor: string | null;
 }
 
-export interface ResetIntent {
+interface OperationTarget {
   operationId: string;
   targetId: string;
   email: string;
   windowEnd: string;
+}
+
+export type AdminIntent = OperationTarget &
+  (
+    { action: 'reset_usage' } | { action: 'add_extra_requests'; amount: number }
+  );
+
+export const MAX_WINDOW_BONUS = 1_000_000;
+
+export function isGrantAmount(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value > 0 &&
+    value <= MAX_WINDOW_BONUS
+  );
 }
 
 const ADMIN_REQUEST_TIMEOUT_MS = 5000;
@@ -135,17 +152,20 @@ export async function getAccounts(
   });
 }
 
-export async function resolveReset(
+export async function resolveOperation(
   actorId: string,
-  intent: ResetIntent,
+  intent: AdminIntent,
   mode: 'submit' | 'status',
   signal: AbortSignal,
 ) {
-  const { targetId, operationId, windowEnd } = intent;
+  const { targetId, operationId, windowEnd, action } = intent;
+  const amount = action === 'add_extra_requests' ? intent.amount : undefined;
   const status = mode === 'status';
   const path = status
     ? 'operations/' + encodeURIComponent(operationId)
-    : 'accounts/' + encodeURIComponent(targetId) + '/reset-usage';
+    : 'accounts/' +
+      encodeURIComponent(targetId) +
+      (action === 'reset_usage' ? '/reset-usage' : '/add-extra-requests');
   try {
     return await request(
       actorId,
@@ -177,7 +197,8 @@ export async function resolveReset(
           operation.actorId !== actorId ||
           operation.targetId !== targetId ||
           operation.windowEnd !== windowEnd ||
-          operation.action !== 'reset_usage'
+          operation.action !== action ||
+          operation.amount !== amount
         ) {
           return 'unknown';
         }
@@ -187,6 +208,13 @@ export async function resolveReset(
             break;
           case 'pending':
             if (response.status === (status ? 200 : 202)) return 'pending';
+            break;
+          case 'cap_exceeded':
+            if (
+              action === 'add_extra_requests' &&
+              response.status === (status ? 200 : 409)
+            )
+              return 'cap_exceeded';
             break;
           case 'expired':
           case 'not_applied':
@@ -204,12 +232,12 @@ export async function resolveReset(
         : {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ operationId, windowEnd }),
+            body: JSON.stringify({ operationId, windowEnd, amount }),
           },
     );
   } catch (error) {
     if (error instanceof AdminSessionError) throw error;
-    // A transport or decoding failure cannot establish whether the reset ran.
+    // A transport or decoding failure cannot establish whether the operation ran.
     return 'unknown';
   }
 }

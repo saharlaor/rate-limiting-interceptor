@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../../App';
@@ -22,10 +28,17 @@ function page(
   used: number,
   end = windowEnd,
   sampledAt = Date.parse(end) - 60_000,
+  bonus = 0,
 ) {
   return Response.json({
     accounts: [
-      { ...account, used, remaining: 100 - used, effectiveQuota: 100 },
+      {
+        ...account,
+        used,
+        bonus,
+        remaining: 100 + bonus - used,
+        effectiveQuota: 100 + bonus,
+      },
     ],
     windowEnd: end,
     sampledAt,
@@ -477,4 +490,163 @@ it('keeps a saved record when a status response belongs to another intent', asyn
   await screen.findByText(/Reset outcome is unknown/);
   expect(sessionStorage.getItem(storageKey)).toBe(raw);
   expect(fetchMock).toHaveBeenCalledTimes(3);
+});
+
+it('shows active extras, validates the grant, and retries the exact saved amount after reload', async () => {
+  const bonusPage = () => page(95, windowEnd, undefined, 25);
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(bonusPage())
+    .mockRejectedValueOnce(new TypeError('Offline'));
+  const user = userEvent.setup();
+  const view = render(<App />);
+  expect(await screen.findByText('30 / 125 remaining')).toBeTruthy();
+  expect(screen.getByText('25 extra requests')).toBeTruthy();
+  expect(screen.getByText('76% used')).toBeTruthy();
+  await user.click(
+    screen.getByRole('button', {
+      name: 'Add extra requests for ' + account.email,
+    }),
+  );
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Add extra requests',
+  });
+  expect(
+    within(dialog).getByRole('button', { name: 'Close confirmation' }),
+  ).toBeTruthy();
+  expect(dialog.textContent).toContain(account.email);
+  expect(dialog.textContent).toContain('2099-12-08 11:00 UTC');
+  expect(dialog.textContent).toContain('2099-12-08 12:00 UTC');
+  const input = screen.getByRole('textbox', { name: 'Extra requests' });
+  const confirm = screen.getByRole<HTMLButtonElement>('button', {
+    name: 'Confirm extra requests',
+  });
+  for (const invalid of ['0', '1.5', '1000001']) {
+    await user.clear(input);
+    await user.type(input, invalid);
+    expect(confirm.disabled).toBe(true);
+  }
+  await user.clear(input);
+  await user.type(input, '10');
+  await user.click(confirm);
+  await screen.findByText(/Grant outcome is unknown/);
+  const [path, init] = fetchMock.mock.calls[2];
+  expect(path).toBe(
+    '/api/admin/accounts/' + account.id + '/add-extra-requests',
+  );
+  expect(JSON.parse(String(init?.body))).toEqual({
+    operationId: expect.any(String),
+    windowEnd,
+    amount: 10,
+  });
+  expect(JSON.parse(sessionStorage.getItem(storageKey)!)).toMatchObject({
+    action: 'add_extra_requests',
+    targetId: account.id,
+    amount: 10,
+  });
+
+  view.unmount();
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(page(0, '2099-12-08T13:00:00.000Z'))
+    .mockImplementationOnce(async () =>
+      Response.json(
+        {
+          ...JSON.parse(String(init?.body)),
+          actorId: admin.id,
+          targetId: account.id,
+          action: 'add_extra_requests',
+          outcome: 'cap_exceeded',
+        },
+        { status: 409 },
+      ),
+    )
+    .mockResolvedValueOnce(page(0, '2099-12-08T13:00:00.000Z'));
+  render(<App />);
+  await screen.findByText('100 / 100 remaining');
+  expect(
+    screen.getByRole<HTMLButtonElement>('button', { name: /Reset usage for/ })
+      .disabled,
+  ).toBe(true);
+  await user.click(screen.getByRole('button', { name: 'Retry same grant' }));
+  await screen.findByText(/window bonus cap/);
+  expect(fetchMock.mock.calls[5]).toEqual([
+    path,
+    expect.objectContaining({
+      body: init?.body,
+      headers: expect.objectContaining({ 'X-Expected-Admin-Id': admin.id }),
+    }),
+  ]);
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
+});
+
+it('keeps a saved grant on a mismatched receipt or a denial and blocks new changes for the next admin', async () => {
+  const raw = JSON.stringify({
+    ...savedIntent,
+    action: 'add_extra_requests',
+    amount: 20,
+  });
+  sessionStorage.setItem(storageKey, raw);
+  const nextAdmin = { ...admin, id: '00000000-0000-4000-8000-000000000005' };
+  const denied = new Response(
+    new ReadableStream({ cancel: () => new Promise<void>(() => {}) }),
+    { status: 403 },
+  );
+  const readJson = vi.spyOn(denied, 'json');
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(page(95))
+    .mockResolvedValueOnce(
+      Response.json({
+        ...JSON.parse(raw),
+        actorId: admin.id,
+        outcome: 'applied',
+        amount: 21,
+      }),
+    )
+    .mockResolvedValueOnce(denied)
+    .mockResolvedValueOnce(Response.json(nextAdmin))
+    .mockResolvedValueOnce(page(95));
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByText('5 / 100 remaining');
+  await user.click(screen.getByRole('button', { name: 'Check status' }));
+  await waitFor(() =>
+    expect(screen.getByText(/Grant outcome is unknown/)).toBeTruthy(),
+  );
+  expect(sessionStorage.getItem(storageKey)).toBe(raw);
+  await user.click(screen.getByRole('button', { name: 'Retry same grant' }));
+  await user.click(
+    await screen.findByRole('button', { name: 'Refresh session' }),
+  );
+  await screen.findByText(/Another admin has a saved operation/);
+  expect(readJson).not.toHaveBeenCalled();
+  expect(screen.queryByRole('button', { name: 'Retry same grant' })).toBeNull();
+  expect(
+    screen.getByRole<HTMLButtonElement>('button', {
+      name: /Add extra requests for/,
+    }).disabled,
+  ).toBe(true);
+  expect(
+    screen.getByRole<HTMLButtonElement>('button', { name: /Reset usage for/ })
+      .disabled,
+  ).toBe(true);
+  expect(sessionStorage.getItem(storageKey)).toBe(raw);
+});
+
+it('retains a grant record with a malformed amount without sending an operation request', async () => {
+  const raw = JSON.stringify({
+    ...savedIntent,
+    action: 'add_extra_requests',
+    amount: '20',
+  });
+  sessionStorage.setItem(storageKey, raw);
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(page(95));
+  render(<App />);
+  await screen.findByText(/recovery storage is unavailable/);
+  expect(screen.queryByRole('button', { name: 'Check status' })).toBeNull();
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(sessionStorage.getItem(storageKey)).toBe(raw);
 });

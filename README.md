@@ -70,15 +70,15 @@ docker compose run --build --rm --no-deps \
 
 The accounts are `admin@example.test` (admin), `user1@example.test` (user), and `user2@example.test` (user). Each gets the password from the corresponding variable. Rerunning the seed preserves existing accounts, roles, and passwords.
 
-| Method and public path    | Behavior                                                                                                                                                                 |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `GET /api/`               | Public liveness. Returns the starter response independently of database availability.                                                                                    |
-| `GET /api/ready`          | Public readiness. Returns 200 with `{"status":"ok"}` or 503 with `{"status":"unavailable"}`.                                                                             |
-| `POST /api/auth/sign-in`  | Accepts JSON with `email` and `password`. Returns `id`, `email`, and `role` and sets an opaque HttpOnly cookie.                                                          |
-| `POST /api/auth/sign-out` | Returns 204 after sign-out or when no session cookie was sent. If revocation cannot be confirmed, returns 503 and preserves the cookie for a retry.                      |
-| `GET /api/auth/me`        | Returns the current account.                                                                                                                                             |
-| `GET /api/limited`        | Uses one of 100 admissions per account per UTC hour. Returns `userId` and the remaining quota in `x-count`, or 429 on exhaustion and 503 when quota cannot be confirmed. |
-| `GET /api/admin/check`    | Returns the admin role after a server-side policy check.                                                                                                                 |
+| Method and public path    | Behavior                                                                                                                                                                                                    |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/`               | Public liveness. Returns the starter response independently of database availability.                                                                                                                       |
+| `GET /api/ready`          | Public readiness. Returns 200 with `{"status":"ok"}` or 503 with `{"status":"unavailable"}`.                                                                                                                |
+| `POST /api/auth/sign-in`  | Accepts JSON with `email` and `password`. Returns `id`, `email`, and `role` and sets an opaque HttpOnly cookie.                                                                                             |
+| `POST /api/auth/sign-out` | Returns 204 after sign-out or when no session cookie was sent. If revocation cannot be confirmed, returns 503 and preserves the cookie for a retry.                                                         |
+| `GET /api/auth/me`        | Returns the current account.                                                                                                                                                                                |
+| `GET /api/limited`        | Charges one admission against the account’s UTC-hour quota (100 plus any active bonus). Returns `userId` and the remaining quota in `x-count`, or 429 on exhaustion and 503 when quota cannot be confirmed. |
+| `GET /api/admin/check`    | Returns the admin role after a server-side policy check.                                                                                                                                                    |
 
 Compose probes `GET /ready` directly on the backend. It tests PostgreSQL access to the identity tables and waits at most one second for the probe. Apply the migration before starting the stack so the backend can become healthy and Compose can start the frontend. PostgreSQL is required for API startup. Quota Redis is independent of identity readiness and startup.
 
@@ -151,31 +151,41 @@ For the combined PostgreSQL and Redis integration suites and the two-app quota H
 
 In a disposable app environment with provisioned accounts, sign in through the
 browser as an admin. **Account quotas** shows the current UTC window and remaining
-quota for each account. Use **Next page** and **Previous page** to browse or
+quota, active extras and percentage used for each account. Use **Next page** and **Previous page** to browse or
 **Refresh quotas** to fetch a new snapshot. The page also requests a new snapshot
 when the displayed window closes. The dashboard uses Redis's sampled time
 and subtracts elapsed request time, so a slow response can hide the previous
 window early. It checks up to three times with increasing delays before asking
 you to refresh manually. A regular account sees the regular signed-in screen.
 
-To exercise a reset, make a covered request as a test user, then refresh the
-admin view and choose **Reset usage** on that account. Verify the email and UTC
-window in the confirmation. After **Usage reset applied**, the page reloads the
-quota. If no covered requests have been admitted since the reset, the account
-shows 100 / 100 remaining in the same window.
+Make a covered request as a test user, then refresh the admin view. Choose
+**Add extra requests** on that account and enter **25**. Verify the target email
+and the UTC start and expiry, then confirm. After **Extra requests applied**,
+the refreshed card shows 25 extra requests and 124 / 125 remaining if the
+account has one charged request. The grant leaves usage unchanged. The card
+returns to the base quota at the next UTC hour. Grant amounts are whole numbers
+from 1 to 1,000,000 and each account can have at most 1,000,000 extras per window.
 
-For a pending or unknown result, **Check status** reads the saved operation and
-**Retry same reset** submits the original operation ID, account and window so the
-API can reconcile it. The tab keeps one unresolved reset per signed-in admin in
-session storage across reloads. A five-second request timeout or a missing status
-keeps the record available for recovery. If the authenticated admin changes,
-the dashboard hides quotas and requires a session refresh. Record the displayed operation ID before closing
-the tab if manual reconciliation is needed. The server rejects attempts to apply
-that intent to a later quota window. See the [manual reconciliation procedure](backend/README.md#operator-reconciliation).
+Choose **Reset usage** on the same account before the window ends and verify the
+email and window. After **Usage reset applied**, the account shows 125 / 125
+remaining if no new requests have been admitted. The active extras retain
+their original expiry.
+
+For a pending or unknown result, **Check status** reads the saved operation.
+**Retry same grant** or **Retry same reset** submits the original action, ID,
+account, window and grant amount. The tab keeps the unresolved action in
+session storage across reloads and blocks new changes, including after an
+admin switch. A five-second deadline or a missing status keeps the action
+available for recovery. If the authenticated admin changes, the dashboard
+hides quotas and requires a session refresh. Record the displayed operation ID
+before closing the tab if manual reconciliation is needed. The server never
+applies an intent to a later window. See the
+[manual reconciliation procedure](backend/README.md#operator-reconciliation).
 
 The page reads `GET /api/admin/accounts` through the same-origin proxy. The
 endpoint is admin-only, requires the expected-admin header, and pages in ascending account ID order. It defaults to 20
 accounts, accepts a `limit` from 1 to 50, and accepts the previous page's
 `nextCursor` as `after`. Each page is one Redis quota snapshot with one UTC
-window end. The REST page covers snapshots and reset only. Other quota controls,
-request history, analytics, and live notifications are future work.
+window end. The REST page supports quota snapshots, usage resets and
+current-window grants. Base-limit editing, pause/resume, request history,
+analytics, live notifications and Redis state-loss recovery are future work.
