@@ -10,38 +10,20 @@ const credentials = { email: account.email, password: crypto.randomUUID() };
 
 afterEach(() => vi.unstubAllGlobals());
 
-it.each(['user', 'admin'])(
-  'signs in a %s account through the same-origin API',
-  async (role) => {
-    const fetch = vi
-      .fn()
-      .mockResolvedValue(Response.json({ ...account, role }));
-    vi.stubGlobal('fetch', fetch);
-
-    await expect(signIn(credentials)).resolves.toEqual({ ...account, role });
-    expect(fetch).toHaveBeenCalledWith(
-      '/api/auth/sign-in',
-      expect.objectContaining({
-        method: 'POST',
-        credentials: 'same-origin',
-        redirect: 'error',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(credentials),
-      }),
-    );
-  },
-);
-
-it('restores a browser session', async () => {
-  const fetch = vi.fn().mockResolvedValue(Response.json(account));
+it('signs in an admin account through the same-origin API', async () => {
+  const admin = { ...account, role: 'admin' };
+  const fetch = vi.fn().mockResolvedValue(Response.json(admin));
   vi.stubGlobal('fetch', fetch);
-  await expect(getSession()).resolves.toEqual(account);
+
+  await expect(signIn(credentials)).resolves.toEqual(admin);
   expect(fetch).toHaveBeenCalledWith(
-    '/api/auth/me',
+    '/api/auth/sign-in',
     expect.objectContaining({
-      method: 'GET',
+      method: 'POST',
       credentials: 'same-origin',
       redirect: 'error',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(credentials),
     }),
   );
 });

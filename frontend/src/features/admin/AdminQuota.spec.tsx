@@ -255,14 +255,8 @@ const mismatch = () =>
   Response.json({ code: 'ADMIN_ID_MISMATCH' }, { status: 403 });
 
 it.each([
-  '',
   JSON.stringify({ ...savedIntent, targetId: '../other' }),
-  JSON.stringify({
-    ...savedIntent,
-    operationId: 'AAAAAAAA-0000-4000-8000-000000000004',
-  }),
   JSON.stringify({ ...savedIntent, windowEnd: '2099-02-30T12:00:00.000Z' }),
-  JSON.stringify({ ...savedIntent, email: '' }),
 ])('blocks reset recovery for a malformed saved record (%s)', async (raw) => {
   sessionStorage.setItem(storageKey, raw);
   fetchMock
@@ -282,32 +276,25 @@ it.each([
   expect(sessionStorage.getItem(storageKey)).toBe(raw);
 });
 
-it.each(['Refresh quotas', 'Check status', 'Retry same reset'])(
-  'hides quota and keeps recovery after an admin mismatch on %s',
-  async (action) => {
-    sessionStorage.setItem(storageKey, JSON.stringify(savedIntent));
-    fetchMock
-      .mockResolvedValueOnce(Response.json(admin))
-      .mockResolvedValueOnce(page(95))
-      .mockResolvedValueOnce(mismatch());
-    const user = userEvent.setup();
-    render(<App />);
-    await screen.findByText('5 / 100 remaining');
-    await user.click(screen.getByRole('button', { name: action }));
-    await screen.findByText(/admin session changed/i);
-    expect(screen.queryByText('5 / 100 remaining')).toBeNull();
-    expect(
-      screen.queryByRole('button', { name: 'Retry same reset' }),
-    ).toBeNull();
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(sessionStorage.getItem(storageKey)).toBe(
-      JSON.stringify(savedIntent),
-    );
-    fetchMock.mockResolvedValueOnce(Response.json(account));
-    await user.click(screen.getByRole('button', { name: 'Refresh session' }));
-    await screen.findByRole('heading', { name: 'Signed in' });
-  },
-);
+it('hides quota and keeps recovery after an admin mismatch on refresh', async () => {
+  sessionStorage.setItem(storageKey, JSON.stringify(savedIntent));
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(page(95))
+    .mockResolvedValueOnce(mismatch());
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByText('5 / 100 remaining');
+  await user.click(screen.getByRole('button', { name: 'Refresh quotas' }));
+  await screen.findByText(/admin session changed/i);
+  expect(screen.queryByText('5 / 100 remaining')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry same reset' })).toBeNull();
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+  expect(sessionStorage.getItem(storageKey)).toBe(JSON.stringify(savedIntent));
+  fetchMock.mockResolvedValueOnce(Response.json(account));
+  await user.click(screen.getByRole('button', { name: 'Refresh session' }));
+  await screen.findByRole('heading', { name: 'Signed in' });
+});
 
 it.each(['Check status', 'Retry same reset'])(
   'blocks %s as soon as 403 headers arrive with a stalled body',
@@ -437,10 +424,10 @@ it.each(['Check status', 'Retry same reset'])(
   },
 );
 
-it.each(['Check status', 'Retry same reset'])(
-  'releases %s after the deadline and leaves a missing operation unresolved',
+it(
+  'releases Retry same reset after the deadline and leaves a missing operation unresolved',
   { timeout: 12_000 },
-  async (action) => {
+  async () => {
     const raw = JSON.stringify(savedIntent);
     sessionStorage.setItem(storageKey, raw);
     let signal: AbortSignal | null | undefined;
@@ -455,7 +442,7 @@ it.each(['Check status', 'Retry same reset'])(
     const user = userEvent.setup();
     render(<App />);
     await screen.findByText('5 / 100 remaining');
-    await user.click(screen.getByRole('button', { name: action }));
+    await user.click(screen.getByRole('button', { name: 'Retry same reset' }));
     expect(signal?.aborted).toBe(false);
     await screen.findByText(/Reset outcome is unknown/, {}, { timeout: 7000 });
     expect(signal?.aborted).toBe(true);

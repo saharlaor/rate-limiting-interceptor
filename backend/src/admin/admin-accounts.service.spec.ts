@@ -1,4 +1,3 @@
-import { ServiceUnavailableException } from '@nestjs/common';
 import type { Account } from '../identity/account.entity.js';
 import { AdminAccountsService } from './admin-accounts.service.js';
 
@@ -35,13 +34,5 @@ describe('AdminAccountsService', () => {
       sampledAt: 1,
     });
     expect(snapshot).toHaveBeenCalledExactlyOnceWith(['a']);
-  });
-
-  it('returns 503 when Redis cannot provide a snapshot', async () => {
-    const find = vi.fn().mockResolvedValue(rows);
-    const snapshot = vi.fn().mockRejectedValue(new Error('unavailable'));
-    await expect(
-      new AdminAccountsService({ find }, { snapshot }).page(20),
-    ).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 });

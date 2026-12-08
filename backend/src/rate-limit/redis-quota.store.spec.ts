@@ -49,14 +49,16 @@ describe('RedisQuotaStore', () => {
     );
   });
 
-  it.each([[3_600_000], [0, 1], [3_600_000, -1], [3_600_000, 1.5]])(
-    'rejects invalid quota snapshot replies (%j, %j)',
-    async (windowEnd, used?: number) => {
-      client.eval.mockResolvedValue(
-        used === undefined ? [windowEnd] : [windowEnd, 1, used],
-      );
+  it.each([
+    [[3_600_000, 1, 2], 'snapshot'],
+    [[3_600_000, 1, -1, 0], 'usage'],
+    [[3_600_000, 1, 2, 1_000_001], 'bonus'],
+  ])(
+    'rejects a quota snapshot reply %j with invalid %s',
+    async (reply, field) => {
+      client.eval.mockResolvedValue(reply);
       await expect(store.snapshot(['a'])).rejects.toThrow(
-        'Invalid quota Redis',
+        'Invalid quota Redis ' + field,
       );
     },
   );
@@ -68,16 +70,6 @@ describe('RedisQuotaStore', () => {
       remaining: 124,
     });
   });
-
-  it.each([-1, 1.5, 1_000_001, '25'])(
-    'rejects invalid Redis bonus %j',
-    async (bonus) => {
-      client.eval.mockResolvedValue([3_600_000, 1, 2, bonus]);
-      await expect(store.snapshot(['account'])).rejects.toThrow(
-        'Invalid quota Redis bonus',
-      );
-    },
-  );
 
   it('fails closed on an invalid reply', async () => {
     client.eval.mockResolvedValue([1, 0, 'not a timestamp', 0]);

@@ -138,7 +138,11 @@ it('restores a session through /me on a fresh mount after sign-in', async () => 
   expect(fetchMock).toHaveBeenCalledTimes(3);
   expect(fetchMock).toHaveBeenLastCalledWith(
     '/api/auth/me',
-    expect.objectContaining({ method: 'GET' }),
+    expect.objectContaining({
+      method: 'GET',
+      credentials: 'same-origin',
+      redirect: 'error',
+    }),
   );
 });
 

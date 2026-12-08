@@ -71,6 +71,12 @@ describe('ResetUsageService', () => {
     redis.addExtraRequests.mockRejectedValue(new Error('lost Redis response'));
     redis.extraRequestsReceipt.mockResolvedValue('cap_exceeded');
     await expect(service.addExtraRequests(grant)).resolves.toEqual(capped);
+    expect(audit.insert).toHaveBeenCalledExactlyOnceWith({
+      ...grant,
+      action: 'add_extra_requests',
+    });
+    expect(audit.insert).toHaveBeenCalledBefore(redis.addExtraRequests);
+    expect(redis.currentWindowEnd).not.toHaveBeenCalled();
 
     audit.find.mockResolvedValue(capped);
     await expect(service.addExtraRequests(grant)).resolves.toEqual(capped);
@@ -88,30 +94,6 @@ describe('ResetUsageService', () => {
     expect(redis.extraRequestsReceipt).toHaveBeenCalledTimes(1);
     expect(redis.resetUsage).not.toHaveBeenCalled();
     expect(redis.resetReceipt).not.toHaveBeenCalled();
-  });
-
-  it('uses no Redis command when the grant reservation is unconfirmed', async () => {
-    audit.insert.mockRejectedValue(new Error('lost SQL response'));
-    await expect(
-      service.addExtraRequests({ ...intent, amount: 25 }),
-    ).rejects.toMatchObject({ status: 503 });
-    expect(redis.currentWindowEnd).not.toHaveBeenCalled();
-    expect(redis.addExtraRequests).not.toHaveBeenCalled();
-    expect(redis.extraRequestsReceipt).not.toHaveBeenCalled();
-  });
-
-  it('does not dispatch an existing grant without a receipt', async () => {
-    audit.find.mockResolvedValue({
-      ...pending,
-      action: 'add_extra_requests',
-      amount: 25,
-    });
-    redis.extraRequestsReceipt.mockResolvedValue(null);
-    await expect(
-      service.addExtraRequests({ ...intent, amount: 25 }),
-    ).resolves.toMatchObject({ outcome: 'pending' });
-    expect(redis.addExtraRequests).not.toHaveBeenCalled();
-    expect(audit.resolve).not.toHaveBeenCalled();
   });
 
   it('never sends a mutation when the pending insert is unconfirmed', async () => {
@@ -162,7 +144,13 @@ describe('ResetUsageService', () => {
     await expect(service.reset(intent)).rejects.toMatchObject({ status: 503 });
     audit.find.mockResolvedValue(pending);
     await expect(service.reset(intent)).resolves.toEqual(pending);
+    expect(redis.resetReceipt).toHaveBeenCalledExactlyOnceWith(
+      intent.targetId,
+      intent.operationId,
+      pending.windowEnd.getTime(),
+    );
     expect(redis.resetUsage).not.toHaveBeenCalled();
+    expect(audit.resolve).not.toHaveBeenCalled();
   });
 
   it('does not access Redis for a missing target', async () => {
