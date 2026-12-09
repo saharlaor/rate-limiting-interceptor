@@ -19,7 +19,13 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import {
   AdminSessionError,
   getAccounts,
@@ -33,8 +39,17 @@ import {
   isGrantAmount,
   MAX_WINDOW_BONUS,
   resolveOperation,
+  quotaStatuses,
 } from './admin-api';
-import type { AdminIntent, PauseIntent } from './admin-api';
+import type { AccountFilters, AdminIntent, PauseIntent } from './admin-api';
+import {
+  AccountDetails,
+  QuotaAnalytics,
+  activityRanges,
+  activityTime,
+  DashboardPagination,
+  dashboardReads,
+} from './AdminDashboardWidgets';
 
 const resetMessages = {
   cap_exceeded: 'The window bonus cap was reached',
@@ -266,6 +281,11 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
   const verified =
     connection.online && connection.generation === verifiedGeneration;
 
+  const [filters, setFilters] = useState<AccountFilters>({});
+  const [search, setSearch] = useState('');
+  const [searchError, setSearchError] = useState('');
+  const [showAnalytics, setShowAnalytics] = useState(false);
+  const [detailId, setDetailId] = useState<string>();
   const [cursors, setCursors] = useState<(string | null)[]>([null]);
   const cursor = cursors[cursors.length - 1];
   const client = useQueryClient();
@@ -298,6 +318,7 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
       currentConnection.current = next;
       setConnection(next);
       setConfirmation(null);
+      setDetailId(undefined);
       setRolloverAttempt(0);
       pendingRequest.current?.abort();
       void client.cancelQueries({ queryKey: ['admin', actorId] });
@@ -316,11 +337,20 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
     };
   }, [actorId, client]);
 
+  const canReadDashboard = useCallback(
+    () =>
+      active.current &&
+      !authBlocked.current &&
+      currentConnection.current === connection &&
+      connection.online,
+    [connection],
+  );
+
   const snapshot = useQuery({
-    queryKey: [...accountPages, connection.generation, cursor],
+    queryKey: [...accountPages, connection.generation, cursor, filters],
     queryFn: async ({ signal }) => {
       try {
-        const quota = await getAccounts(actorId, cursor, signal);
+        const quota = await getAccounts(actorId, cursor, signal, filters);
         if (
           !signal.aborted &&
           active.current &&
@@ -388,6 +418,7 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
       return;
     setRolloverAttempt(0);
     void refetch();
+    void client.invalidateQueries({ queryKey: dashboardReads(actorId) });
   }
 
   useEffect(() => {
@@ -493,7 +524,7 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
       }
 
       // A read already in flight may have captured the quota before the operation.
-      await client.cancelQueries({ queryKey: accountPages });
+      await client.cancelQueries({ queryKey: adminQueries });
       if (active.current && !request.signal.aborted) refresh();
     } catch (error) {
       if (!active.current || request.signal.aborted) return;
@@ -590,6 +621,22 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
     );
   }
 
+  function applyFilters(next: AccountFilters) {
+    setFilters(next);
+    setCursors([null]);
+    setDetailId(undefined);
+    setRolloverAttempt(0);
+  }
+
+  const widgetScope = {
+    actorId,
+    generation: connection.generation,
+    canRead: canReadDashboard,
+    onDenied: (error: AdminSessionError) => {
+      if (currentConnection.current === connection) blockSession(error);
+    },
+  };
+
   const otherRecovery = hasOtherRecovery(storageKey);
   const changesDisabled =
     savedOperation !== null ||
@@ -611,8 +658,95 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
           Refresh quotas
         </Button>
       </Group>
+      {verified && (
+        <>
+          <Group align="end">
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                const id = search.trim().toLowerCase();
+                if (id && !isCanonicalUuid(id)) {
+                  setSearchError('Enter a full account UUID.');
+                  return;
+                }
+                setSearchError('');
+                applyFilters({ ...filters, id: id || undefined });
+              }}
+            >
+              <Group align="end">
+                <TextInput
+                  label="Account ID"
+                  value={search}
+                  maxLength={36}
+                  error={searchError}
+                  onChange={(event) => setSearch(event.currentTarget.value)}
+                />
+                <Button type="submit" variant="default">
+                  Search
+                </Button>
+              </Group>
+            </form>
+            <NativeSelect
+              label="Quota status"
+              value={filters.status ?? ''}
+              data={[{ value: '', label: 'All statuses' }, ...quotaStatuses]}
+              onChange={(event) =>
+                applyFilters({
+                  ...filters,
+                  status: (event.currentTarget.value ||
+                    undefined) as AccountFilters['status'],
+                })
+              }
+            />
+            <NativeSelect
+              label="Last active"
+              value={filters.lastActive ?? ''}
+              data={[{ value: '', label: 'Any activity' }, ...activityRanges]}
+              onChange={(event) =>
+                applyFilters({
+                  ...filters,
+                  lastActive: (event.currentTarget.value ||
+                    undefined) as AccountFilters['lastActive'],
+                })
+              }
+            />
+          </Group>
+          <Group>
+            <Button
+              variant="default"
+              aria-expanded={showAnalytics}
+              onClick={() => setShowAnalytics(!showAnalytics)}
+            >
+              {showAnalytics ? 'Hide analytics' : 'Show analytics'}
+            </Button>
+          </Group>
+          {showAnalytics && <QuotaAnalytics {...widgetScope} />}
+          {detailId && (
+            <AccountDetails
+              key={detailId}
+              {...widgetScope}
+              accountId={detailId}
+              onClose={() => setDetailId(undefined)}
+            />
+          )}
+        </>
+      )}
       {!connection.online && (
         <Text component="output">Quota access is offline.</Text>
+      )}
+      {verified && (
+        <DashboardPagination
+          label="Account"
+          previous={cursors.length > 1}
+          next={page?.nextCursor}
+          loading={loading}
+          onPage={(after) => {
+            setCursors((current) =>
+              after ? [...current, after] : current.slice(0, -1),
+            );
+            setRolloverAttempt(0);
+          }}
+        />
       )}
       {loading && <Text component="output">Loading account quotas…</Text>}
       {!loading && stale && (
@@ -691,19 +825,25 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
       {page && (
         <>
           <Text>Quota window ends {utc(page.windowEnd)}</Text>
-          {page.accounts.length === 0 && <Text>No accounts on this page.</Text>}
+          {page.accounts.length === 0 && (
+            <Text>
+              {page.nextCursor
+                ? 'No accounts match on this page. More accounts remain to check.'
+                : 'No accounts on this page.'}
+            </Text>
+          )}
           <SimpleGrid cols={{ base: 1, sm: 2 }}>
             {page.accounts.map((account) => {
               const percentage = (account.used * 100) / account.effectiveQuota;
-              const status = account.paused
-                ? 'Paused'
-                : percentage >= 100
-                  ? 'Exceeded'
-                  : percentage >= 90
-                    ? 'Warning'
-                    : 'OK';
+              const status = account.status;
               return (
-                <Paper key={account.id} withBorder p="md">
+                <Paper
+                  component="article"
+                  aria-label={account.email}
+                  key={account.id}
+                  withBorder
+                  p="md"
+                >
                   <Stack
                     gap="xs"
                     align="flex-start"
@@ -747,7 +887,20 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
                           : 'Paused until resumed'}
                       </Text>
                     )}
+                    <Text size="sm">
+                      Last quota-covered request{' '}
+                      {account.lastRequestAt
+                        ? activityTime(account.lastRequestAt)
+                        : '— none recorded in the past 7 days'}
+                    </Text>
                     <Group gap="xs">
+                      <Button
+                        variant="default"
+                        aria-label={'View activity for ' + account.email}
+                        onClick={() => setDetailId(account.id)}
+                      >
+                        View activity
+                      </Button>
                       <Button
                         variant="default"
                         disabled={changesDisabled}
@@ -826,28 +979,6 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
             })}
           </SimpleGrid>
         </>
-      )}
-      {verified && (cursors.length > 1 || page?.nextCursor) && (
-        <Group>
-          {cursors.length > 1 && (
-            <Button
-              variant="default"
-              disabled={loading}
-              onClick={() => setCursors(cursors.slice(0, -1))}
-            >
-              Previous page
-            </Button>
-          )}
-          {page?.nextCursor && (
-            <Button
-              variant="default"
-              disabled={loading}
-              onClick={() => setCursors([...cursors, page.nextCursor])}
-            >
-              Next page
-            </Button>
-          )}
-        </Group>
       )}
       <Modal
         opened={verified && confirmation !== null && !windowEnded}

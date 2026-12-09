@@ -1,3 +1,7 @@
+import {
+  ACTIVITY_RANGES,
+  RequestActivityStore,
+} from '../../src/activity/request-activity.store.js';
 import { randomUUID } from 'node:crypto';
 import { AdminOperationStore } from '../../src/admin/admin-operation.store.js';
 import { ZERO_POLICY_VERSION } from '../../src/rate-limit/quota-policy.script.js';
@@ -25,12 +29,14 @@ describe('PostgreSQL identity', () => {
   let database: DataSource;
   const apps: INestApplication<App>[] = [];
 
-  async function createApp() {
+  async function createApp(decidedAt?: number) {
     const module = await Test.createTestingModule({
       imports: [AppModule],
     })
       .overrideProvider(QUOTA_STORE)
-      .useValue({ admit: async () => ({ admitted: true, remaining: 99 }) })
+      .useValue({
+        admit: async () => ({ admitted: true, remaining: 99, decidedAt }),
+      })
       .compile();
     const app = module.createNestApplication<INestApplication<App>>();
     apps.push(app);
@@ -70,6 +76,161 @@ describe('PostgreSQL identity', () => {
     if (database?.isInitialized) await database.destroy();
     vi.unstubAllEnvs();
   });
+
+  it('persists and pages quota activity, aggregates UTC windows and prunes strictly before the cutoff', async () => {
+    const accounts = await database
+      .getRepository(Account)
+      .find({ order: { id: 'ASC' } });
+    const [first, second] = accounts;
+    const store = new RequestActivityStore(database);
+    const resetId = randomUUID();
+    const sampledAt = Date.UTC(2032, 0, 2, 1, 30);
+    const hourStart = Date.UTC(2032, 0, 2, 1);
+    const cutoff = sampledAt - ACTIVITY_RANGES.week;
+    const event = (
+      accountId: string,
+      time: number,
+      outcome: 'admitted' | 'bypassed' | 'rejected',
+    ) =>
+      store.insert({
+        accountId,
+        occurredAt: new Date(time),
+        outcome,
+        method: 'GET',
+        routeTemplate: '/limited',
+      });
+    try {
+      await event(first.id, cutoff - 1, 'admitted');
+      await event(first.id, cutoff, 'admitted');
+      await event(first.id, Date.UTC(2032, 0, 2) - 1, 'rejected');
+      await event(second.id, Date.UTC(2032, 0, 2), 'rejected');
+      await event(first.id, hourStart, 'admitted');
+      await event(first.id, hourStart, 'rejected');
+      await event(second.id, hourStart, 'bypassed');
+      await event(first.id, sampledAt + 1, 'rejected');
+
+      const audit = new AdminOperationStore(database);
+      const resetWindowEnd = new Date(hourStart + ACTIVITY_RANGES.hour);
+      await audit.insert({
+        operationId: resetId,
+        actorId: second.id,
+        targetId: first.id,
+        windowEnd: resetWindowEnd.toISOString(),
+      });
+      expect(await store.lastReset(first.id)).toBeNull();
+      const applied = await audit.resolve(resetId, 'applied');
+      expect(await store.lastReset(first.id)).toEqual({
+        confirmedAt: applied.resolvedAt,
+        windowEnd: resetWindowEnd,
+      });
+
+      expect(await store.latest([first.id], sampledAt)).toEqual(
+        new Map([[first.id, new Date(hourStart)]]),
+      );
+      const firstPage = await store.history(first.id, sampledAt, 'hour', 1);
+      expect(firstPage.events).toMatchObject([
+        { method: 'GET', routeTemplate: '/limited' },
+      ]);
+      expect(firstPage.nextCursor).not.toBeNull();
+      const secondPage = await store.history(
+        first.id,
+        sampledAt,
+        'hour',
+        1,
+        firstPage.nextCursor ?? undefined,
+      );
+      expect(secondPage.events).toHaveLength(1);
+      expect(secondPage.events[0].id).not.toBe(firstPage.events[0].id);
+      expect(secondPage.nextCursor).toBeNull();
+
+      expect(
+        await store.analytics(sampledAt, resetWindowEnd.getTime()),
+      ).toEqual({
+        totalRegistered: accounts.length,
+        rejected: 2,
+        hourEvents: 3,
+        activeIds: [first.id, second.id],
+        topUsers: [
+          { id: first.id, requests: 1 },
+          { id: second.id, requests: 1 },
+        ],
+      });
+      expect(await store.prune(new Date(cutoff))).toBe(1);
+      const remaining = await store.history(first.id, sampledAt, 'week', 10);
+      expect(remaining.events.at(-1)?.occurredAt).toEqual(new Date(cutoff));
+    } finally {
+      await database.query(
+        'DELETE FROM quota_request_activity WHERE occurred_at BETWEEN $1 AND $2',
+        [new Date(cutoff - 1), new Date(sampledAt + 1)],
+      );
+      await database.query(
+        'DELETE FROM admin_operations WHERE operation_id = $1',
+        [resetId],
+      );
+    }
+  });
+
+  it('times out blocked activity writes and reuses recorder slots without blocking admission', async () => {
+    const decidedAt = Date.UTC(2032, 0, 3);
+    const server = await createApp(decidedAt);
+    const app = apps.at(-1)!;
+    const signIn = await server
+      .post('/auth/sign-in')
+      .send({ email: 'user1@example.test', password })
+      .expect(200);
+    const cookie = signIn.get('Set-Cookie')?.[0]?.split(';')[0] ?? '';
+    const limited = () =>
+      server.get('/limited').set('Cookie', cookie).expect(200);
+    const insert = vi.spyOn(app.get(RequestActivityStore), 'insert');
+    const lock = database.createQueryRunner();
+    const waiters = async () => {
+      const [result] = await lock.query(
+        "SELECT count(*)::int AS waiting FROM pg_locks WHERE relation = 'quota_request_activity'::regclass AND NOT granted",
+      );
+      return result.waiting;
+    };
+    try {
+      await lock.startTransaction();
+      await lock.query('LOCK TABLE quota_request_activity IN SHARE MODE');
+      await Promise.all(Array.from({ length: 4 }, limited));
+      await vi.waitFor(async () => expect(await waiters()).toBe(4));
+      // All recorder slots are still occupied when this authenticated request succeeds.
+      await limited();
+      expect(await waiters()).toBe(4);
+      expect(insert).toHaveBeenCalledTimes(4);
+      const blocked = await Promise.allSettled(
+        insert.mock.results.map(({ value }) => value),
+      );
+      expect(blocked).toEqual(
+        Array.from({ length: 4 }, () =>
+          expect.objectContaining({
+            status: 'rejected',
+            reason: expect.objectContaining({ code: '57014' }),
+          }),
+        ),
+      );
+
+      await lock.rollbackTransaction();
+      await Promise.all(Array.from({ length: 4 }, limited));
+      await vi.waitFor(() => expect(insert).toHaveBeenCalledTimes(8));
+      await Promise.all(insert.mock.results.slice(4).map(({ value }) => value));
+      const [result] = await database.query(
+        'SELECT count(*)::int AS written FROM quota_request_activity WHERE occurred_at = $1',
+        [new Date(decidedAt)],
+      );
+      expect(result.written).toBe(4);
+    } finally {
+      if (lock.isTransactionActive) await lock.rollbackTransaction();
+      await lock.release();
+      await Promise.allSettled(insert.mock.results.map(({ value }) => value));
+      insert.mockRestore();
+      await database.query(
+        'DELETE FROM quota_request_activity WHERE occurred_at = $1',
+        [new Date(decidedAt)],
+      );
+      await server.post('/auth/sign-out').set('Cookie', cookie).expect(204);
+    }
+  }, 10_000);
 
   it('checks the actual identity schema and recovers once it is usable', async () => {
     const server = await createApp();

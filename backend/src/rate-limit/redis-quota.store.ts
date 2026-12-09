@@ -139,13 +139,32 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
   private readonly snapshots = new QuotaRedisConnection();
 
   async admit(accountId: string): Promise<QuotaDecision> {
-    return this.parseDecision(
-      await this.quota.evaluate(
-        ADMIT_QUOTA_SCRIPT,
-        [quotaKey(accountId), bonusKey(accountId), policyKey(accountId)],
-        [],
-      ),
+    return this.parseDecision(await this.evaluateAdmission(accountId, []));
+  }
+
+  private evaluateAdmission(accountId: string, args: string[]) {
+    return this.quota.evaluate(
+      ADMIT_QUOTA_SCRIPT,
+      [quotaKey(accountId), bonusKey(accountId), policyKey(accountId)],
+      args,
     );
+  }
+
+  async admitWithActivity(accountId: string) {
+    const reply = await this.evaluateAdmission(accountId, ['record']);
+    if (!Array.isArray(reply) || reply.length !== 5)
+      throw new Error('Invalid quota Redis activity reply');
+    const [, , end, , decidedAt]: unknown[] = reply;
+    const windowEnd = this.parseWindowEnd(end);
+    if (
+      typeof decidedAt !== 'number' ||
+      !Number.isSafeInteger(decidedAt) ||
+      decidedAt < windowEnd - 3_600_000 ||
+      decidedAt >= windowEnd
+    ) {
+      throw new Error('Invalid quota decision time');
+    }
+    return { ...this.parseDecision(reply.slice(0, 4)), decidedAt };
   }
 
   async snapshot(accountIds: readonly string[]) {

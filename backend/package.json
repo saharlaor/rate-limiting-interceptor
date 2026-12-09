@@ -22,6 +22,7 @@
     "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
     "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\"",
     "db:restore-policy": "node dist/database/restore-policy.js",
+    "db:prune-activity": "node dist/database/prune-request-activity.js",
     "db:migrate": "node dist/database/migrate.js",
     "db:seed:demo": "node dist/database/seed-demo.js",
     "test:integration": "vitest run --config ./vitest.config.integration.ts",

@@ -11,7 +11,13 @@ import { RateLimitModule } from './rate-limit/rate-limit.module.js';
 
 @Module({
   imports: [
-    TypeOrmModule.forRootAsync({ useFactory: databaseOptions }),
+    TypeOrmModule.forRootAsync({
+      useFactory: () => ({
+        ...databaseOptions(),
+        connectTimeoutMS: 2_000,
+        extra: { statement_timeout: 2_000 },
+      }),
+    }),
     IdentityModule,
     RateLimitModule,
     AdminOperationsModule,

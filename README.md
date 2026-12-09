@@ -217,3 +217,20 @@ window end. After known Redis loss, use the
 [offline policy restore procedure](backend/README.md#offline-policy-restore-after-known-redis-loss)
 while the API is out of service. Request history, analytics, and live
 notifications are future work.
+
+### Stage 2 dashboard demo
+
+After applying migrations in the disposable demo environment, make a covered
+request as a test user. In the admin view, refresh quotas and find that account
+using its full ID. Check the latest recorded request and try the status and
+last-active filters. Filtered pages can be empty and still offer **Next page**.
+
+Open **View activity** and switch between **Past hour**, **Past day**, and
+**Past 7 days**. Compare the current quota window end with the latest
+confirmed manual reset. Use **Show analytics** to view total registered
+accounts, near-limit percentage, recorded UTC-day 429s, and current-hour
+top users. After a manual reset, refreshed charged usage can fall while
+the recorded activity and ranking still include earlier decisions.
+The dashboard reads over REST. Activity can have gaps and the cards
+show unavailable when the documented reporting caps are exceeded.
+See [dashboard contract and activity retention](backend/README.md#quota-activity-and-dashboard-reads).

@@ -1,5 +1,14 @@
 import type { Account } from '../auth/auth-api';
 
+export const quotaStatuses = ['OK', 'Warning', 'Exceeded', 'Paused'] as const;
+export type ActivityRange = 'hour' | 'day' | 'week';
+
+export interface AccountFilters {
+  id?: string;
+  status?: (typeof quotaStatuses)[number];
+  lastActive?: ActivityRange;
+}
+
 interface AccountQuota extends Account {
   used: number;
   bonus: number;
@@ -10,12 +19,15 @@ interface AccountQuota extends Account {
   pausedUntil: string | null;
   remaining: number;
   effectiveQuota: number;
+  status: (typeof quotaStatuses)[number];
+  lastRequestAt: string | null;
 }
 
 interface QuotaPage {
   accounts: AccountQuota[];
   windowEnd: string;
   sampledAt: number;
+  nextBoundary: number;
   nextCursor: string | null;
 }
 
@@ -216,8 +228,14 @@ export async function getAccounts(
   actorId: string,
   after: string | null,
   signal: AbortSignal,
+  filters: AccountFilters = {},
 ) {
-  const query = after ? '?after=' + encodeURIComponent(after) : '';
+  const params = new URLSearchParams();
+  if (after) params.set('after', after);
+  if (filters.id) params.set('id', filters.id);
+  if (filters.status) params.set('status', filters.status);
+  if (filters.lastActive) params.set('lastActive', filters.lastActive);
+  const query = params.size ? '?' + params.toString() : '';
   // Redis samples during the request. Subtracting the whole elapsed request
   // time may expire the view early and avoids extending it by network latency.
   const started = performance.now();
@@ -235,30 +253,126 @@ export async function getAccounts(
     ) {
       throw new Error('Invalid quota snapshot time');
     }
-    const nextBoundary = page.accounts.reduce((boundary, account) => {
+    if (
+      !Number.isSafeInteger(page.nextBoundary) ||
+      page.nextBoundary <= page.sampledAt ||
+      page.nextBoundary > end
+    ) {
+      throw new Error('Invalid quota snapshot boundary');
+    }
+    for (const account of page.accounts) {
       if (
         !isPolicyVersion(account.baseVersion) ||
         !isPolicyVersion(account.pauseVersion)
       )
         throw new Error('Invalid quota policy version');
-      if (account.pausedUntil == null) return boundary;
+      if (account.pausedUntil == null) continue;
       if (
         !account.paused ||
         !isUtcTimestamp(account.pausedUntil) ||
-        Date.parse(account.pausedUntil) <= page.sampledAt
+        Date.parse(account.pausedUntil) <= page.sampledAt ||
+        Date.parse(account.pausedUntil) < page.nextBoundary
       )
         throw new Error('Invalid quota pause expiry');
-      return Math.min(boundary, Date.parse(account.pausedUntil));
-    }, end);
+    }
     return {
       ...page,
-      nextBoundary,
       remainingMs: (boundary = end) =>
         boundary -
         page.sampledAt -
         Math.max(performance.now() - started, Date.now() - wallStarted),
     };
   });
+}
+
+interface ActivityPage {
+  account: AccountQuota;
+  lastReset: { confirmedAt: string; windowEnd: string } | null;
+  events: {
+    id: string;
+    occurredAt: string;
+    outcome: 'admitted' | 'rejected' | 'bypassed';
+    method: string;
+    routeTemplate: string | null;
+  }[];
+  nextCursor: string | null;
+}
+
+interface Analytics {
+  totalRegistered: number;
+  rejectedTodayUtc: number | null;
+  nearLimit: { warning: number; unpaused: number; percent: number } | null;
+  topUsers: { id: string; requests: number }[] | null;
+  nextBoundary: number;
+}
+
+export class DashboardUnavailableError extends Error {}
+
+async function getDashboardData<T>(
+  actorId: string,
+  path: string,
+  signal: AbortSignal,
+  boundary: (data: T, end: number) => number,
+) {
+  const started = performance.now();
+  const wallStarted = Date.now();
+  return request(actorId, path, signal, async (response) => {
+    if (response.status === 503)
+      throw new DashboardUnavailableError('Unable to read dashboard data');
+    if (!response.ok) throw new Error('Unable to read dashboard data');
+    const data = (await response.json()) as T & {
+      windowEnd: string;
+      sampledAt: number;
+    };
+    if (!isHourEnd(data.windowEnd)) throw new Error('Invalid quota window');
+    const end = Date.parse(data.windowEnd);
+    const next = boundary(data, end);
+    if (
+      !Number.isSafeInteger(data.sampledAt) ||
+      end - data.sampledAt > 3_600_000 ||
+      !Number.isSafeInteger(next) ||
+      next > end ||
+      next <= data.sampledAt
+    ) {
+      throw new Error('Invalid dashboard snapshot time');
+    }
+    return {
+      ...data,
+      remainingMs: () =>
+        next -
+        data.sampledAt -
+        Math.max(performance.now() - started, Date.now() - wallStarted),
+    };
+  });
+}
+
+export function getAccountActivity(
+  actorId: string,
+  accountId: string,
+  range: ActivityRange,
+  after: string | null,
+  signal: AbortSignal,
+) {
+  const params = new URLSearchParams({ range });
+  if (after) params.set('after', after);
+  return getDashboardData<ActivityPage>(
+    actorId,
+    'accounts/' + encodeURIComponent(accountId) + '?' + params.toString(),
+    signal,
+    ({ account }, end) =>
+      account.pausedUntil
+        ? Math.min(end, Date.parse(account.pausedUntil))
+        : end,
+  );
+}
+
+export function getAnalytics(actorId: string, signal: AbortSignal) {
+  return getDashboardData<Analytics>(
+    actorId,
+    'analytics',
+    signal,
+    (data) => data.nextBoundary,
+  );
 }
 
 export async function resolveOperation(

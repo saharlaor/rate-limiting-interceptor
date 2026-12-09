@@ -27,7 +27,10 @@ import {
   policyDecisionBody,
 } from './policy.schemas.js';
 import type { AdminOperation } from './admin-operation.store.js';
-import { AdminAccountsService } from './admin-accounts.service.js';
+import {
+  AdminAccountsService,
+  QUOTA_STATUSES,
+} from './admin-accounts.service.js';
 import { ResetUsageService } from './reset-usage.service.js';
 
 const uuid = z.uuid().transform((value) => value.toLowerCase());
@@ -75,15 +78,39 @@ function operationResponse(operation: AdminOperation, response?: Response) {
   return reset;
 }
 
+const activityRange = z.enum(['hour', 'day', 'week']);
+const pageLimit = z
+  .string()
+  .regex(/^\d{1,2}$/)
+  .transform(Number)
+  .pipe(z.number().int().min(1).max(50))
+  .optional()
+  .transform((limit) => limit ?? 20);
+
 const accountsQuery = z.strictObject({
   after: uuid.optional(),
-  limit: z
+  limit: pageLimit,
+  id: uuid.optional(),
+  status: z.enum(QUOTA_STATUSES).optional(),
+  lastActive: activityRange.optional(),
+});
+
+const historyQuery = z.strictObject({
+  after: z
     .string()
-    .regex(/^\d{1,2}$/)
-    .transform(Number)
-    .pipe(z.number().int().min(1).max(50))
-    .optional()
-    .transform((limit) => limit ?? 20),
+    .length(61)
+    .refine((value) => {
+      const [time, id, extra] = value.split('/');
+      return (
+        extra === undefined &&
+        !time.startsWith('0000-') &&
+        z.iso.datetime({ precision: 3 }).safeParse(time).success &&
+        uuid.safeParse(id).success
+      );
+    })
+    .optional(),
+  limit: pageLimit,
+  range: activityRange.default('hour'),
 });
 
 @Controller('admin')
@@ -102,7 +129,37 @@ export class AdminOperationsController {
     @Query({ schema: accountsQuery }) query: z.infer<typeof accountsQuery>,
   ) {
     checkExpectedAdmin(actor, expected);
-    return this.accountsService.page(query.limit, query.after);
+    const { limit, after, ...filters } = query;
+    return this.accountsService.page(limit, after, filters);
+  }
+
+  @Can(AdminPolicy, 'access')
+  @RateLimitExempt()
+  @Get('accounts/:targetId')
+  detail(
+    @CurrentUser() actor: AccountIdentity,
+    @Headers('x-expected-admin-id') expected: unknown,
+    @Param('targetId', { schema: uuid }) targetId: string,
+    @Query({ schema: historyQuery }) query: z.infer<typeof historyQuery>,
+  ) {
+    checkExpectedAdmin(actor, expected);
+    return this.accountsService.detail(
+      targetId,
+      query.range,
+      query.limit,
+      query.after,
+    );
+  }
+
+  @Can(AdminPolicy, 'access')
+  @RateLimitExempt()
+  @Get('analytics')
+  analytics(
+    @CurrentUser() actor: AccountIdentity,
+    @Headers('x-expected-admin-id') expected: unknown,
+  ) {
+    checkExpectedAdmin(actor, expected);
+    return this.accountsService.analytics();
   }
 
   @Can(AdminPolicy, 'access')

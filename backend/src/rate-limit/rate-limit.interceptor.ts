@@ -13,7 +13,12 @@ import { Reflector } from '@nestjs/core';
 import type { Request, Response } from 'express';
 import { tap } from 'rxjs';
 import type { AccountIdentity } from '../identity/account.entity.js';
-import { QUOTA_STORE, type QuotaStore } from './quota-store.js';
+import { RequestActivityRecorder } from '../activity/request-activity-recorder.js';
+import {
+  QUOTA_STORE,
+  type QuotaStore,
+  type QuotaDecision,
+} from './quota-store.js';
 import { RateLimitExempt } from './rate-limit-exempt.decorator.js';
 
 @Injectable()
@@ -21,6 +26,8 @@ export class RateLimitInterceptor implements NestInterceptor {
   constructor(
     private readonly reflector: Reflector,
     @Inject(QUOTA_STORE) private readonly store: QuotaStore,
+    @Inject(RequestActivityRecorder)
+    private readonly activity: Pick<RequestActivityRecorder, 'record'>,
   ) {}
 
   async intercept(context: ExecutionContext, next: CallHandler) {
@@ -36,15 +43,30 @@ export class RateLimitInterceptor implements NestInterceptor {
 
     const http = context.switchToHttp();
     // The Nest authentication guard mirrors the verified principal here before interceptors run.
-    const { user } = http.getRequest<Request & { user?: AccountIdentity }>();
+    const { user, method, route } = http.getRequest<
+      Request & { user?: AccountIdentity }
+    >();
     if (!user?.id) throw new UnauthorizedException();
 
-    let decision;
+    let decision: QuotaDecision & { decidedAt?: number };
     try {
-      decision = await this.store.admit(user.id);
+      decision = await (this.store.admitWithActivity?.(user.id) ??
+        this.store.admit(user.id));
     } catch {
       throw new ServiceUnavailableException(
         'Request quota is temporarily unavailable',
+      );
+    }
+
+    if (decision.decidedAt !== undefined) {
+      // Express exposes the registered route pattern here. URL and params contain request input.
+      const template = (route as { path?: unknown } | undefined)?.path;
+      this.activity.record(
+        user.id,
+        method,
+        decision,
+        decision.decidedAt,
+        template,
       );
     }
 

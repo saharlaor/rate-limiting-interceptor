@@ -1,3 +1,4 @@
+import { RequestActivityStore } from '../src/activity/request-activity.store.js';
 import { ZERO_POLICY_VERSION } from '../src/rate-limit/quota-policy.script.js';
 import { ResetUsageService } from '../src/admin/reset-usage.service.js';
 import { AdminOperationsModule } from '../src/admin/admin-operations.module.js';
@@ -54,6 +55,12 @@ describe('Identity HTTP', () => {
   };
   const findAccounts = vi.fn();
   const snapshot = vi.fn();
+  const activity = {
+    latest: vi.fn().mockResolvedValue(new Map()),
+    history: vi.fn(),
+    lastReset: vi.fn(),
+    analytics: vi.fn(),
+  };
   const policyOperation =
     vi.fn<
       import('../src/rate-limit/redis-quota.store.js').RedisQuotaStore['policyOperation']
@@ -78,6 +85,8 @@ describe('Identity HTTP', () => {
           throw new Error('quota unavailable');
         },
       })
+      .overrideProvider(RequestActivityStore)
+      .useValue(activity)
       .overrideProvider(AdminOperationStore)
       .useValue(audit)
       .overrideProvider(getRepositoryToken(Account))
@@ -287,9 +296,12 @@ describe('Identity HTTP', () => {
             pausedUntil: null,
             remaining: 30,
             effectiveQuota: 125,
+            status: 'OK',
+            lastRequestAt: null,
           },
         ],
         nextCursor: first.id,
+        nextBoundary: Date.parse(windowEnd),
         windowEnd,
         sampledAt: Date.parse(windowEnd) - 1000,
       });
@@ -329,9 +341,12 @@ describe('Identity HTTP', () => {
             pausedUntil: null,
             remaining: 100,
             effectiveQuota: 100,
+            status: 'OK',
+            lastRequestAt: null,
           },
         ],
         nextCursor: null,
+        nextBoundary: Date.parse(windowEnd),
         windowEnd,
         sampledAt: Date.parse(windowEnd) - 1000,
       });
@@ -350,6 +365,73 @@ describe('Identity HTTP', () => {
       .set(expectedAdmin, admin.id)
       .expect('Cache-Control', 'no-store')
       .expect(503);
+    expect(admit).not.toHaveBeenCalled();
+  });
+
+  it('routes authenticated activity detail and analytics reads without a quota charge', async () => {
+    const cookie =
+      (await signIn(admin.email).expect(200)).get('Set-Cookie')?.[0] ?? '';
+    const get = (path: string) =>
+      request(app.getHttpServer())
+        .get('/admin/' + path)
+        .set('Cookie', cookie)
+        .set(expectedAdmin, admin.id)
+        .expect('Cache-Control', 'no-store');
+    const windowEnd = Date.parse('2026-12-08T12:00:00Z');
+    const sampledAt = windowEnd - 1000;
+    const lastRequestAt = new Date(sampledAt - 1);
+    findAccounts.mockResolvedValueOnce([user]);
+    snapshot
+      .mockResolvedValueOnce({
+        windowEnd,
+        sampledAt,
+        used: [3],
+        bonus: [0],
+        base: [100],
+        pause: [0],
+        baseVersions: [ZERO_POLICY_VERSION],
+        pauseVersions: [ZERO_POLICY_VERSION],
+      })
+      .mockResolvedValueOnce({ windowEnd, sampledAt });
+    activity.latest.mockResolvedValueOnce(new Map([[user.id, lastRequestAt]]));
+    activity.lastReset.mockResolvedValueOnce({
+      confirmedAt: lastRequestAt,
+      windowEnd: new Date(windowEnd),
+    });
+    activity.history.mockResolvedValueOnce({ events: [], nextCursor: null });
+    activity.analytics.mockResolvedValueOnce({
+      totalRegistered: 3,
+      rejected: 0,
+      hourEvents: 0,
+      activeIds: [],
+      topUsers: [],
+    });
+    const detail = await get(
+      'accounts/' + user.id + '?range=week&limit=1',
+    ).expect(200);
+    expect(detail.body).toMatchObject({
+      account: { id: user.id, lastRequestAt: lastRequestAt.toISOString() },
+      lastReset: {
+        confirmedAt: lastRequestAt.toISOString(),
+        windowEnd: new Date(windowEnd).toISOString(),
+      },
+      events: [],
+      nextCursor: null,
+    });
+    expect(activity.history).toHaveBeenCalledWith(
+      user.id,
+      sampledAt,
+      'week',
+      1,
+      undefined,
+    );
+    await get('accounts/' + user.id + '?after=bad').expect(400);
+    const analytics = await get('analytics').expect(200);
+    expect(analytics.body).toMatchObject({
+      totalRegistered: 3,
+      nearLimit: { percent: 0, unpaused: 0 },
+      topUsers: [],
+    });
     expect(admit).not.toHaveBeenCalled();
   });
 

@@ -174,12 +174,13 @@ describe('Redis quota admission', () => {
     const boundary = (Math.floor((Number(seconds) * 1000) / hour) + 2) * hour;
     const policy = policyKey(accounts[2]);
     await redis.hSet(policy, 'base', '0000000000000000001:1');
-    const evalAt = (ms: number) =>
+    const evalAt = (ms: number, record = '') =>
       redis.eval(
-        ADMIT_QUOTA_SCRIPT.replace("redis.call('TIME')", '{ARGV[1], ARGV[2]}'),
+        ADMIT_QUOTA_SCRIPT.replace("redis.call('TIME')", '{ARGV[2], ARGV[3]}'),
         {
           keys: [key, bonusKey(accounts[2]), policy],
           arguments: [
+            record,
             String(Math.floor(ms / 1000)),
             String((ms % 1000) * 1000),
           ],
@@ -188,9 +189,21 @@ describe('Redis quota admission', () => {
 
     expect(await evalAt(boundary - 1001)).toEqual([1, 0, boundary, 0]);
     expect(await evalAt(boundary - 1001)).toEqual([0, 0, boundary, 2]);
-    expect(await evalAt(boundary - 1)).toEqual([0, 0, boundary, 1]);
+    expect(await evalAt(boundary - 1, 'record')).toEqual([
+      0,
+      0,
+      boundary,
+      1,
+      boundary - 1,
+    ]);
     expect(await redis.pExpireTime(key)).toBe(boundary);
-    expect(await evalAt(boundary)).toEqual([1, 0, boundary + hour, 0]);
+    expect(await evalAt(boundary, 'record')).toEqual([
+      1,
+      0,
+      boundary + hour,
+      0,
+      boundary,
+    ]);
     expect(await redis.pExpireTime(key)).toBe(boundary + hour);
   });
   it('resets charged usage only, preserves expiry, and deduplicates after later admission', async () => {

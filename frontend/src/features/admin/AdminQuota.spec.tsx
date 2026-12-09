@@ -3,6 +3,7 @@
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -46,10 +47,21 @@ function page(
         pausedUntil,
         remaining: 100 + bonus - used,
         effectiveQuota: 100 + bonus,
+        status: pausedUntil
+          ? 'Paused'
+          : used >= 100 + bonus
+            ? 'Exceeded'
+            : used * 10 >= (100 + bonus) * 9
+              ? 'Warning'
+              : 'OK',
+        lastRequestAt: null,
       },
     ],
     windowEnd: end,
     sampledAt,
+    nextBoundary: pausedUntil
+      ? Math.min(Date.parse(end), Date.parse(pausedUntil))
+      : Date.parse(end),
     nextCursor: null,
   });
 }
@@ -86,7 +98,11 @@ it('shows quota and confirms the target before resetting, then refreshes', async
   render(<App />);
   expect(await screen.findByText('5 / 100 remaining')).toBeTruthy();
   expect(screen.getByText('95% used')).toBeTruthy();
-  expect(screen.getByText('Warning')).toBeTruthy();
+  expect(
+    within(screen.getByRole('article', { name: account.email })).getByText(
+      'Warning',
+    ),
+  ).toBeTruthy();
   expect(screen.getByText(/2099-12-08 12:00 UTC/)).toBeTruthy();
 
   await user.click(
@@ -121,7 +137,9 @@ it('retains an unknown reset across reload and retries only the original intent'
     .mockRejectedValueOnce(new TypeError('Offline'));
   const user = userEvent.setup();
   const view = render(<App />);
-  expect(await screen.findByText('Exceeded')).toBeTruthy();
+  expect(
+    await screen.findByText('Exceeded', { selector: 'span' }),
+  ).toBeTruthy();
   await user.click(
     screen.getByRole('button', { name: 'Reset usage for ' + account.email }),
   );
@@ -139,7 +157,7 @@ it('retains an unknown reset across reload and retries only the original intent'
     .mockResolvedValueOnce(Response.json(admin))
     .mockResolvedValueOnce(page(100));
   render(<App />);
-  await screen.findByText('Exceeded');
+  await screen.findByText('Exceeded', { selector: 'span' });
   expect(
     screen.getByRole<HTMLButtonElement>('button', {
       name: 'Reset usage for ' + account.email,
@@ -200,6 +218,7 @@ it('offers to refresh after an unavailable snapshot and shows an empty page', as
   fetchMock.mockResolvedValueOnce(
     Response.json({
       accounts: [],
+      nextBoundary: Date.parse(windowEnd),
       windowEnd,
       sampledAt: Date.parse(windowEnd) - 60_000,
       nextCursor: null,
@@ -706,13 +725,13 @@ it('recovers an ambiguous timed pause by status after reload and refreshes at it
     )
     .mockResolvedValueOnce(page(100, nextWindow, Date.parse(expiry)));
   render(<App />);
-  await screen.findByText('Exceeded');
+  await screen.findByText('Exceeded', { selector: 'span' });
   expect(fetchMock).toHaveBeenCalledTimes(6);
   await user.click(screen.getByRole('button', { name: 'Check status' }));
   await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(8));
   expect(sessionStorage.getItem(storageKey)).not.toBeNull();
   await user.click(screen.getByRole('button', { name: 'Check status' }));
-  await screen.findByText('Paused');
+  await screen.findByText('Paused', { selector: 'span' });
   expect(screen.getByText('0 / 100 remaining')).toBeTruthy();
   expect(screen.getByText('100% used')).toBeTruthy();
   expect(screen.getByText('Paused until 2099-12-08 12:14:00 UTC')).toBeTruthy();
@@ -726,7 +745,7 @@ it('recovers an ambiguous timed pause by status after reload and refreshes at it
     '/api/admin/operations/' + body.operationId,
     expect.objectContaining({ headers: { 'X-Expected-Admin-Id': admin.id } }),
   ]);
-  await screen.findByText('Exceeded', {}, { timeout: 2000 });
+  await screen.findByText('Exceeded', { selector: 'span' }, { timeout: 2000 });
   expect(fetchMock).toHaveBeenCalledTimes(11);
 });
 
@@ -877,4 +896,184 @@ it('refreshes a snapshot on reconnect without retrying a saved policy', async ()
   expect(
     fetchMock.mock.calls.every(([, init]) => init?.method !== 'POST'),
   ).toBe(true);
+});
+
+it('hides expanded activity and analytics offline and verifies the session before requesting them again', async () => {
+  const sampledAt = Date.parse(windowEnd) - 60_000;
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(page(95))
+    .mockResolvedValueOnce(
+      Response.json({
+        totalRegistered: 3,
+        nearLimit: { percent: 100, warning: 1, unpaused: 1 },
+        rejectedTodayUtc: 1,
+        topUsers: [{ id: account.id, requests: 5 }],
+        windowEnd,
+        sampledAt,
+        nextBoundary: Date.parse(windowEnd),
+      }),
+    )
+    .mockImplementationOnce(
+      (_path, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(init.signal?.reason),
+            { once: true },
+          );
+        }),
+    )
+    .mockResolvedValueOnce(mismatch());
+
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(
+    await screen.findByRole('button', { name: 'Show analytics' }),
+  );
+  await screen.findByText('429s today (UTC)');
+  await user.click(
+    screen.getByRole('button', { name: 'View activity for ' + account.email }),
+  );
+  await screen.findByText('Loading Account activity…');
+  const request = fetchMock.mock.calls[3][1];
+  expect(new Headers(request?.headers).get('X-Expected-Admin-Id')).toBe(
+    admin.id,
+  );
+
+  act(() => window.dispatchEvent(new Event('offline')));
+  expect(screen.queryByText('429s today (UTC)')).toBeNull();
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(request?.signal?.aborted).toBe(true);
+  expect(fetchMock).toHaveBeenCalledTimes(4);
+
+  act(() => window.dispatchEvent(new Event('online')));
+  await screen.findByText(/admin session changed/i);
+  expect(fetchMock.mock.calls[4][0]).toBe('/api/admin/accounts');
+  expect(fetchMock).toHaveBeenCalledTimes(5);
+  expect(screen.queryByText('429s today (UTC)')).toBeNull();
+});
+
+it('rechecks an initial analytics 503, an expired first snapshot and a rollover 503 with backoff', async () => {
+  const analytics = (sampledAt: number) =>
+    Response.json({
+      totalRegistered: 3,
+      nearLimit: null,
+      rejectedTodayUtc: 0,
+      topUsers: [],
+      windowEnd,
+      sampledAt,
+      nextBoundary: Date.parse(windowEnd),
+    });
+  let finishFirst!: (response: Response) => void;
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(page(95))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishFirst = resolve;
+        }),
+    )
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(analytics(Date.parse(windowEnd) - 60_000));
+
+  render(<App />);
+  const show = await screen.findByRole('button', { name: 'Show analytics' });
+  vi.useFakeTimers();
+  const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  fireEvent.click(show);
+  await advance(10);
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+  await advance(200);
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+  await advance(50);
+  await advance(10);
+  expect(fetchMock).toHaveBeenCalledTimes(4);
+  finishFirst(analytics(Date.parse(windowEnd) - 1));
+  await advance(10);
+  expect(screen.queryByText('429s today (UTC)')).toBeNull();
+  expect(fetchMock).toHaveBeenCalledTimes(4);
+  await advance(400);
+  expect(fetchMock).toHaveBeenCalledTimes(4);
+  await advance(100);
+  await advance(10);
+  expect(fetchMock).toHaveBeenCalledTimes(5);
+  expect(screen.queryByText('429s today (UTC)')).toBeNull();
+  await advance(900);
+  expect(fetchMock).toHaveBeenCalledTimes(5);
+  await advance(100);
+  await advance(10);
+  expect(fetchMock).toHaveBeenCalledTimes(6);
+  expect(screen.getByText('429s today (UTC)')).toBeTruthy();
+});
+
+it('keeps pagination focus through loading, a sparse page and an error, and clears the cursor on filter change', async () => {
+  const emptyPage = (
+    nextCursor: string | null,
+    nextBoundary = Date.parse(windowEnd),
+  ) =>
+    Response.json({
+      accounts: [],
+      windowEnd,
+      sampledAt: Date.parse(windowEnd) - 60_000,
+      nextBoundary,
+      nextCursor,
+    });
+  let finishNext!: (response: Response) => void;
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(emptyPage(account.id))
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishNext = resolve;
+        }),
+    )
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(emptyPage(null, Date.parse(windowEnd) - 59_900))
+    .mockResolvedValueOnce(page(20));
+  const user = userEvent.setup();
+  render(<App />);
+  const next = await screen.findByRole('button', { name: 'Next page' });
+  await screen.findByText(/More accounts remain/);
+  const pagination = screen.getByRole('group', { name: 'Account pagination' });
+  next.focus();
+  await user.keyboard('{Enter}');
+  expect(await screen.findByText('Loading account quotas…')).toBeTruthy();
+  expect(document.activeElement).toBe(pagination);
+
+  finishNext(emptyPage(admin.id));
+  await screen.findByText(/More accounts remain/);
+  expect(document.activeElement).toBe(pagination);
+  await user.tab();
+  expect(document.activeElement).toBe(
+    screen.getByRole('button', { name: 'Previous page' }),
+  );
+  await user.tab();
+  expect(document.activeElement).toBe(next);
+  await user.keyboard('{Enter}');
+  await screen.findByText(/Unable to load current quota/);
+  expect(document.activeElement).toBe(pagination);
+  await user.tab();
+  expect(document.activeElement).toBe(
+    screen.getByRole('button', { name: 'Previous page' }),
+  );
+  const status = screen.getByLabelText('Quota status');
+  status.focus();
+  vi.useFakeTimers();
+  const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  fireEvent.change(status, { target: { value: 'OK' } });
+  await advance(10);
+  expect(screen.getByText('No accounts on this page.')).toBeTruthy();
+  expect(fetchMock.mock.lastCall?.[0]).toBe('/api/admin/accounts?status=OK');
+
+  await advance(100);
+  expect(screen.queryByText('No accounts on this page.')).toBeNull();
+  await advance(250);
+  await advance(10);
+  expect(screen.getByText('80 / 100 remaining')).toBeTruthy();
+  expect(fetchMock.mock.lastCall?.[0]).toBe('/api/admin/accounts?status=OK');
+  expect(document.activeElement).toBe(status);
 });

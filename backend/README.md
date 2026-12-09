@@ -221,14 +221,16 @@ from the expected admin, the server returns `403` with
 The authenticated principal supplies the audit actor ID.
 
 - `GET /admin/accounts` returns `200` with `accounts`, `nextCursor`, `windowEnd`,
-  and `sampledAt` (Unix milliseconds sampled by Redis in the same read).
+  `sampledAt` (Unix milliseconds sampled by Redis in the same read), and
+  `nextBoundary` (Unix milliseconds when the page next needs a fresh sample).
   It pages by ascending UUID, with optional `after` and `limit` (1–50,
   default 20). Each account has `used`, `baseLimit`, `bonus`, `effectiveQuota`
   (base plus active bonus), `remaining` (effective quota less usage, floored at
   zero), `paused`, and `pausedUntil` (ISO UTC for a finite active pause, otherwise
   null), and independent `baseVersion` and `pauseVersion` fences. Versions
   are 19-digit decimal strings, with all zeroes for a field without a decision.
-  A quota snapshot failure returns `503`.
+  See [quota activity and dashboard reads](#quota-activity-and-dashboard-reads)
+  for filtering and last activity. A dashboard data failure returns `503`.
 
 - `GET /admin/quota-window` returns `200` with
   `{"windowEnd":"2026-12-07T18:00:00.000Z"}`, using Redis time. It reads
@@ -471,3 +473,99 @@ that samples a time at or after expiry also removes the matching marker.
    including after an override, and the independent hourly usage and bonus
    requirement in step 2 is satisfied. Reopen traffic only then. Normal
    healthy restarts use persisted Redis state.
+
+### Quota activity and dashboard reads
+
+The REST paths below use the admin session and `X-Expected-Admin-Id` from
+the account quota API and set `Cache-Control: no-store`. Reads do not charge
+quota. Unavailable PostgreSQL or Redis reads return 503. The NGINX paths
+have an additional `/api` prefix.
+
+| GET path                    | Contract                                                                                                                                                                                                                                                                                    |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/admin/accounts`           | Adds `status` and `lastRequestAt` to each account. Optional `id` matches a full UUID, `status` accepts `OK`, `Warning`, `Exceeded`, or `Paused`, and `lastActive` accepts `hour`, `day`, or `week`. Filters combine with AND.                                                               |
+| `/admin/accounts/:targetId` | Returns `account`, `windowEnd`, `sampledAt`, `lastReset`, `events`, and `nextCursor`. `lastReset` is null or contains `confirmedAt` (when the applied outcome was recorded) and the reset's original `windowEnd`. Use `range=hour\|day\|week`, default `hour`. Unknown accounts return 404. |
+| `/admin/analytics`          | Returns `totalRegistered`, `nearLimit`, `rejectedTodayUtc`, `topUsers`, `sampledAt`, `windowEnd`, and `nextBoundary` (epoch milliseconds when live data next expires).                                                                                                                      |
+
+Both paginated endpoints accept `limit` from 1 to 50, default 20, and
+an optional `after` taken from the previous response's `nextCursor`.
+Accounts are ordered by ascending ID. With a status or last-active filter,
+each request evaluates up to 100 candidate accounts from that cursor in a
+single Redis snapshot. A sparse or empty page can have a next cursor. Follow
+it until it is null and restart at the first page when filters change. Live
+filters may change between pages. The page boundary is the earliest of the
+quota window end, an evaluated account's finite pause expiry (including
+accounts excluded by filters), and a displayed account's
+last-active filter cutoff. History uses descending decision time and
+descending event ID as a tie-break, with a rolling cutoff at each read.
+`lastRequestAt` is the most recent retained event at the Redis sample time,
+including bypassed decisions and limiter 429s. It is null when no event was
+recorded in the past seven days.
+
+The effective quota is the base plus active window bonus. OK is below 90%,
+Warning is 90% to below 100%, and Exceeded is at least 100%. Paused takes
+precedence. Analytics counts all registered accounts, including inactive
+accounts. `nearLimit` contains `warning`, `unpaused`, and `percent`. Its
+denominator is the currently unpaused accounts with any recorded decision
+in the current UTC hour, including 429s. The numerator is only those in the
+Warning band. An empty denominator yields 0%. The ranking includes the top
+10 accounts by current-hour admitted plus bypassed decisions, with ID
+ascending for ties. A reset leaves these counts intact. `rejectedTodayUtc`
+counts limiter 429s since midnight UTC.
+
+Activity-based metrics are best effort. Each activity aggregate samples
+events through its Redis clock read. The near-limit calculation samples
+live quota in a second Redis call and returns 503 if that call crosses the
+hour. The near-limit field is null if more than 200 accounts have recorded
+activity in the hour. If the hour contains more than 100,000 events, both
+`nearLimit` and `topUsers` are null. If today contains more than 100,000
+recorded 429s, `rejectedTodayUtc` is null. These fields report unavailable
+instead of exposing partial totals. An empty ranking is an empty array.
+
+### Activity delivery, retention, and rollback
+
+Migration `1796860800000` creates `quota_request_activity` with an event ID,
+account ID, Redis decision timestamp, outcome, a standard HTTP method
+(or `OTHER`), and an optional registered route template such as `/limited`.
+The timestamp identifies the UTC quota hour. Raw URLs, request payloads,
+headers, tokens, and query parameters are absent. The recorder schedules
+the write before downstream handling, so an admitted request may still
+fail downstream. Exempt calls, failed authentication, and unconfirmed
+Redis decisions produce no event. The application schedules PostgreSQL
+inserts off the decision path with at most four pending or in-flight
+writes per process. It drops new events at capacity and drops failed
+writes without retry. Warnings are rate-limited and contain no event
+payload or database error text. Gaps are possible during storage failure,
+overload, and process shutdown. The API sets a 2-second PostgreSQL statement
+timeout and a 2-second timeout for pool checkout or establishing a connection.
+Activity and authentication share the API pool, so these limits bound common
+lock and pool waits while a broader database outage can still affect both.
+Maintenance commands use their own connection settings.
+
+The account/time index supports last activity and history. The time index
+supports cutoff deletion and hourly aggregates, and the partial 429 index
+supports the UTC day count. The migration also adds a partial audit index
+for confirmed reset lookup. Apply it using the existing `db:migrate`
+command before deploying stage 2.
+
+All rolling history reads exclude events strictly older than seven days.
+Schedule the built cleanup command using the existing database maintenance
+connection and a synchronized host clock:
+
+```sh
+npm --prefix backend run db:prune-activity
+```
+
+Each invocation deletes at most 5,000 events strictly before its
+start-time cutoff, oldest first, skipping rows locked by another cleaner.
+Run it at least hourly. Repeat when a batch removes 5,000 rows, since
+expired rows may remain. Run it more frequently if the volume
+requires it. The cleanup role needs SELECT and DELETE on
+`quota_request_activity`. The application uses INSERT and SELECT for
+activity. Admin audit and recovery rows are outside the cleanup query.
+
+The migration's TypeORM `down` drops the new partial audit index and
+the activity table, including all events. Revert to the stage 1 app
+before running that rollback through `DataSource.undoLastMigration()`
+with the migration role and `databaseOptions()`. The rollback preserves
+admin audit rows.

@@ -6,5 +6,8 @@ export type QuotaDecision =
   | { admitted: false; retryAt: number; retryAfter: number };
 
 export interface QuotaStore {
+  admitWithActivity?(
+    accountId: string,
+  ): Promise<QuotaDecision & { decidedAt: number }>;
   admit(accountId: string): Promise<QuotaDecision>;
 }

@@ -16,9 +16,16 @@ class UserController {
 
 describe('RateLimitInterceptor', () => {
   const admit = vi.fn<(id: string) => Promise<QuotaDecision>>();
+  const admitWithActivity =
+    vi.fn<(id: string) => Promise<QuotaDecision & { decidedAt: number }>>();
+  const record = vi.fn();
   const header = vi.fn();
   const next = { handle: vi.fn(() => of('response')) };
-  const interceptor = new RateLimitInterceptor(new Reflector(), { admit });
+  const interceptor = new RateLimitInterceptor(
+    new Reflector(),
+    { admit },
+    { record },
+  );
 
   function context(
     id: string | null = 'first',
@@ -28,7 +35,14 @@ describe('RateLimitInterceptor', () => {
     type: ContextType = 'http',
   ) {
     const execution = new ExecutionContextHost(
-      [{ user: id ? { id } : null }, { statusCode: 200, setHeader: header }],
+      [
+        {
+          user: id ? { id } : null,
+          method: 'GET',
+          route: { path: '/limited' },
+        },
+        { statusCode: 200, setHeader: header },
+      ],
       controller,
       handler,
     );
@@ -73,12 +87,29 @@ describe('RateLimitInterceptor', () => {
   });
 
   it('keeps the charge when downstream fails and omits the success header', async () => {
-    admit.mockResolvedValue({ admitted: true, remaining: 99 });
-    next.handle.mockReturnValue(throwError(() => new Error('downstream')));
+    const decidedAt = Date.UTC(2026, 0, 1);
+    const decision = { admitted: true, remaining: 99, decidedAt } as const;
+    admitWithActivity.mockResolvedValue(decision);
+    const tracked = new RateLimitInterceptor(
+      new Reflector(),
+      { admit, admitWithActivity },
+      { record },
+    );
+    next.handle.mockImplementation(() => {
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        'first',
+        'GET',
+        decision,
+        decidedAt,
+        '/limited',
+      );
+      return throwError(() => new Error('downstream'));
+    });
     await expect(
-      firstValueFrom(await interceptor.intercept(context(), next)),
+      firstValueFrom(await tracked.intercept(context(), next)),
     ).rejects.toThrow('downstream');
-    expect(admit).toHaveBeenCalledExactlyOnceWith('first');
+    expect(admitWithActivity).toHaveBeenCalledExactlyOnceWith('first');
+    expect(admit).not.toHaveBeenCalled();
     expect(header).not.toHaveBeenCalled();
   });
 

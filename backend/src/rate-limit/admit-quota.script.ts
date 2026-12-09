@@ -76,17 +76,22 @@ local bonusKey = KEYS[2]
 ${READ_QUOTA_BONUS_LUA}
 local policyKey = KEYS[3]
 ${READ_QUOTA_POLICY_LUA}
+local function decision(outcome, remaining, retryAfter)
+  local reply = {outcome, remaining, windowEnd, retryAfter}
+  if ARGV[1] == 'record' then reply[5] = now end
+  return reply
+end
 local limit = base + bonus
 if pause ~= 0 then
-  return {2, math.max(0, limit - used), windowEnd, 0}
+  return decision(2, math.max(0, limit - used), 0)
 end
 
 if used >= limit then
-  return {0, 0, windowEnd, math.ceil((windowEnd - now) / 1000)}
+  return decision(0, 0, math.ceil((windowEnd - now) / 1000))
 end
 
 used = used + 1
 local expiry = string.format('%.0f', windowEnd)
 redis.call('SET', KEYS[1], expiry .. ':' .. used, 'PXAT', expiry)
-return {1, limit - used, windowEnd, 0}
+return decision(1, limit - used, 0)
 `;

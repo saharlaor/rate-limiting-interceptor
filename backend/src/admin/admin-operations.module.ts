@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import type { NextFunction, Request, Response } from 'express';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { RequestActivityModule } from '../activity/request-activity.module.js';
 import { Account } from '../identity/account.entity.js';
 import { IdentityModule } from '../identity/identity.module.js';
 import { RateLimitModule } from '../rate-limit/rate-limit.module.js';
@@ -16,6 +17,7 @@ import { ResetUsageService } from './reset-usage.service.js';
 @Module({
   imports: [
     IdentityModule,
+    RequestActivityModule,
     RateLimitModule,
     TypeOrmModule.forFeature([Account]),
   ],
