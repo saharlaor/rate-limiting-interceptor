@@ -1,8 +1,15 @@
+import {
+  policyKey,
+  WRITE_POLICY_SCRIPT,
+  ZERO_POLICY_VERSION,
+} from '../../src/rate-limit/quota-policy.script.js';
+import type { PolicyWrite } from '../../src/rate-limit/quota-policy.js';
 import { createClient, type RedisClientType } from '@redis/client';
 import { randomUUID } from 'node:crypto';
 import {
   ADMIT_QUOTA_SCRIPT,
   MAX_WINDOW_BONUS,
+  SNAPSHOT_QUOTA_SCRIPT,
   bonusKey,
   quotaKey,
 } from '../../src/rate-limit/admit-quota.script.js';
@@ -28,6 +35,8 @@ describe('Redis quota admission', () => {
   const snapshotOperation = randomUUID();
   const bonusAccounts = [randomUUID(), randomUUID()];
   const grantIds = Array.from({ length: 4 }, () => randomUUID());
+  const policyAccount = randomUUID();
+  const policyGrant = randomUUID();
   const bonusReset = randomUUID();
   let redis: RedisClientType;
 
@@ -57,6 +66,11 @@ describe('Redis quota admission', () => {
             resetReceiptKey,
           ),
           ...bonusAccounts.map(bonusKey),
+          quotaKey(policyAccount),
+          bonusKey(policyAccount),
+          policyKey(policyAccount),
+          policyKey(accounts[2]),
+          grantReceiptKey(policyGrant),
           ...grantIds.map(grantReceiptKey),
         ]);
     } finally {
@@ -78,6 +92,10 @@ describe('Redis quota admission', () => {
           sampledAt: expect.any(Number),
           used: [0, 1, 1, 0],
           bonus: [0, 0, 0, 0],
+          base: [100, 100, 100, 100],
+          pause: [0, 0, 0, 0],
+          baseVersions: Array(4).fill(ZERO_POLICY_VERSION),
+          pauseVersions: Array(4).fill(ZERO_POLICY_VERSION),
         });
         expect(
           await stores[0].resetUsage(reset, snapshotOperation, windowEnd),
@@ -87,6 +105,10 @@ describe('Redis quota admission', () => {
           sampledAt: expect.any(Number),
           used: [0, 1, 0, 0],
           bonus: [0, 0, 0, 0],
+          base: [100, 100, 100, 100],
+          pause: [0, 0, 0, 0],
+          baseVersions: Array(4).fill(ZERO_POLICY_VERSION),
+          pauseVersions: Array(4).fill(ZERO_POLICY_VERSION),
         });
         expect(await redis.mGet(snapshotAccounts.map(quotaKey))).toEqual([
           null,
@@ -150,13 +172,14 @@ describe('Redis quota admission', () => {
     // Use a future boundary so Redis wall-clock expiration cannot race this fixture.
     const [seconds] = await redis.sendCommand<string[]>(['TIME']);
     const boundary = (Math.floor((Number(seconds) * 1000) / hour) + 2) * hour;
+    const policy = policyKey(accounts[2]);
+    await redis.hSet(policy, 'base', '0000000000000000001:1');
     const evalAt = (ms: number) =>
       redis.eval(
-        ADMIT_QUOTA_SCRIPT.replace("redis.call('TIME')", '{ARGV[2], ARGV[3]}'),
+        ADMIT_QUOTA_SCRIPT.replace("redis.call('TIME')", '{ARGV[1], ARGV[2]}'),
         {
-          keys: [key, bonusKey(accounts[2])],
+          keys: [key, bonusKey(accounts[2]), policy],
           arguments: [
-            '1',
             String(Math.floor(ms / 1000)),
             String((ms % 1000) * 1000),
           ],
@@ -295,6 +318,224 @@ describe('Redis quota admission', () => {
       'Invalid quota bonus expiry',
     );
     expect(await redis.exists(quotaKey(other))).toBe(0);
+  });
+
+  it('lowers base with live extras, bypasses at exhaustion, and fences pause after resume', async () => {
+    const [first, second] = stores;
+    const identity = { targetId: policyAccount, actorId: randomUUID() };
+    const operation = (version: number) => ({
+      ...identity,
+      operationId: randomUUID(),
+      policyVersion: String(version).padStart(19, '0'),
+      expectedVersion: ZERO_POLICY_VERSION,
+    });
+    const windowEnd = await first.currentWindowEnd();
+    await redis.set(quotaKey(policyAccount), `${windowEnd}:4`, {
+      PXAT: windowEnd,
+    });
+    expect(
+      await first.addExtraRequests(
+        { ...identity, operationId: policyGrant, amount: 2 },
+        windowEnd,
+      ),
+    ).toBe('applied');
+    const base: PolicyWrite = {
+      ...operation(2),
+      action: 'set_base_limit',
+      baseLimit: 1,
+      pausedUntil: null,
+    };
+    expect(await second.policyOperation(base, 'apply')).toBe('applied');
+    expect(await first.admit(policyAccount)).toMatchObject({ admitted: false });
+    const pausedUntil = new Date(windowEnd + 60_000);
+    const pause: PolicyWrite = {
+      ...operation(4),
+      action: 'pause_throttling',
+      pause: { mode: 'until', until: pausedUntil.toISOString() },
+      pausedUntil,
+    };
+    expect(await first.policyOperation(pause, 'apply')).toBe('applied');
+    expect(await second.admit(policyAccount)).toEqual({
+      admitted: true,
+      bypassed: true,
+      remaining: 0,
+    });
+    expect(await second.snapshot([policyAccount])).toMatchObject({
+      used: [4],
+      bonus: [2],
+      base: [1],
+      pause: [pausedUntil.getTime()],
+    });
+    expect(await second.policyOperation(pause, 'restore')).toBe('applied');
+    // Simulate decision time at and across the hour boundary without waiting or changing the Redis clock.
+    const evaluateAt = (now: number) =>
+      redis.eval(
+        ADMIT_QUOTA_SCRIPT.replace("redis.call('TIME')", '{ARGV[1], ARGV[2]}'),
+        {
+          keys: [
+            quotaKey(policyAccount),
+            bonusKey(policyAccount),
+            policyKey(policyAccount),
+          ],
+          arguments: [
+            String(Math.floor(now / 1000)),
+            String((now % 1000) * 1000),
+          ],
+        },
+      );
+    expect(await evaluateAt(windowEnd)).toEqual([2, 1, windowEnd + hour, 0]);
+    const expiry = pausedUntil.getTime();
+    expect(
+      await redis.eval(
+        SNAPSHOT_QUOTA_SCRIPT.replace(
+          "redis.call('TIME')",
+          '{ARGV[1], ARGV[2]}',
+        ),
+        {
+          keys: [
+            quotaKey(policyAccount),
+            bonusKey(policyAccount),
+            policyKey(policyAccount),
+          ],
+          arguments: [
+            String(Math.floor(expiry / 1000)),
+            String((expiry % 1000) * 1000),
+          ],
+        },
+      ),
+    ).toEqual([
+      windowEnd + hour,
+      expiry,
+      0,
+      0,
+      1,
+      0,
+      base.policyVersion,
+      pause.policyVersion,
+    ]);
+    // The synthetic expiry removed the marker while Redis still observes an active deadline.
+    const key = policyKey(policyAccount);
+    const marker = 'pause:' + pause.policyVersion;
+    expect(await first.policyOperation(pause, 'restore')).toBe('superseded');
+    expect(await redis.hGet(key, marker)).toBeNull();
+    expect(((await evaluateAt(windowEnd - 1)) as number[])[0]).toBe(0);
+    await redis.hSet(key, marker, '1');
+    expect(await first.policyOperation(pause, 'restore')).toBe('superseded');
+    const wrongExpiry = String(expiry + 1);
+    const expiryCommand = ['HPEXPIRETIME', key, 'FIELDS', '1', marker];
+    await redis.sendCommand([
+      'HPEXPIREAT',
+      key,
+      wrongExpiry,
+      'FIELDS',
+      '1',
+      marker,
+    ]);
+    expect(await first.policyOperation(pause, 'restore')).toBe('superseded');
+    expect(await redis.sendCommand(expiryCommand)).toEqual([expiry + 1]);
+    await redis.hDel(key, marker);
+    const resume: PolicyWrite = {
+      ...operation(5),
+      expectedVersion: pause.policyVersion,
+      action: 'resume_throttling',
+      pausedUntil: null,
+    };
+    expect(await second.policyOperation(resume, 'apply')).toBe('applied');
+    const stale = { ...pause, ...operation(6) };
+    // Even with a newly allocated, higher version, a delayed first dispatch must
+    // match the live field fence from its original snapshot.
+    expect(await first.policyOperation(stale, 'apply')).toBe('superseded');
+    expect(await second.policyOperation(stale, 'inspect')).toBe('superseded');
+    await expect(
+      first.policyOperation({ ...stale, actorId: randomUUID() }, 'inspect'),
+    ).rejects.toThrow('Policy receipt mismatch');
+    expect(await second.admit(policyAccount)).toMatchObject({
+      admitted: false,
+    });
+    expect(await redis.get(quotaKey(policyAccount))).toBe(`${windowEnd}:4`);
+  });
+
+  it('expires finite Redis fields while retaining their fence and receipt', async () => {
+    const targetId = randomUUID();
+    const key = policyKey(targetId);
+    const quota = stores[0];
+    const pausedUntil = new Date((await quota.decisionTime()) + 700);
+    const pause: PolicyWrite = {
+      targetId,
+      actorId: randomUUID(),
+      operationId: randomUUID(),
+      action: 'pause_throttling',
+      pause: { mode: 'until', until: pausedUntil.toISOString() },
+      policyVersion: '0000000000000000001',
+      expectedVersion: ZERO_POLICY_VERSION,
+      pausedUntil,
+    };
+    try {
+      expect(await quota.policyOperation(pause, 'apply')).toBe('applied');
+      const marker = 'pause:' + pause.policyVersion;
+      expect(await redis.hGet(key, marker)).toBe('1');
+
+      const rejectedVersion = '0000000000000000002';
+      const rejectedId = randomUUID();
+      const deadline = String(pausedUntil.getTime() + 60_000);
+      await expect(
+        redis.eval(
+          WRITE_POLICY_SCRIPT.replace(
+            "redis.call('HSET', key, field, proposed, receiptField, 'applied:' .. identity)",
+            "error('test commit failure')",
+          ),
+          {
+            keys: [key],
+            arguments: [
+              'pause',
+              rejectedVersion,
+              deadline,
+              'receipt:' + rejectedId,
+              'test',
+              'apply',
+              pause.policyVersion,
+              '0',
+            ],
+          },
+        ),
+      ).rejects.toThrow('test commit failure');
+      expect(await redis.hGet(key, 'pause:' + rejectedVersion)).toBe('1');
+      expect(await redis.hGet(key, 'receipt:' + rejectedId)).toBeNull();
+      expect(await quota.snapshot([targetId])).toMatchObject({
+        pause: [pausedUntil.getTime()],
+      });
+
+      await vi.waitFor(
+        async () => expect(await redis.hGet(key, marker)).toBeNull(),
+        { timeout: 2500 },
+      );
+      expect(await quota.policyOperation(pause, 'inspect')).toBe('applied');
+      expect(await quota.policyOperation(pause, 'restore')).toBe('applied');
+      const sampledAt = pausedUntil.getTime() - 60_000;
+      const replay: PolicyWrite = {
+        ...pause,
+        operationId: randomUUID(),
+        policyVersion: '0000000000000000003',
+        expectedVersion: pause.policyVersion,
+        pause: { mode: 'duration', minutes: 1, sampledAt },
+      };
+      expect(await quota.policyOperation(replay, 'apply')).toBe('expired');
+      expect(await quota.policyOperation(replay, 'inspect')).toBe('expired');
+      const earliest = new Date(2);
+      const past: PolicyWrite = {
+        ...replay,
+        operationId: randomUUID(),
+        pause: { mode: 'until', until: earliest.toISOString() },
+        pausedUntil: earliest,
+      };
+      expect(await quota.policyOperation(past, 'apply')).toBe('expired');
+      expect(await quota.snapshot([targetId])).toMatchObject({
+        pause: [0],
+        pauseVersions: [pause.policyVersion],
+      });
+    } finally {
+      await redis.del(key);
+    }
   });
 
   it('does not grant in a later window, even when there is no prior receipt', async () => {

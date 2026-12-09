@@ -1,3 +1,4 @@
+import { ZERO_POLICY_VERSION } from '../src/rate-limit/quota-policy.script.js';
 import { ResetUsageService } from '../src/admin/reset-usage.service.js';
 import { AdminOperationsModule } from '../src/admin/admin-operations.module.js';
 import { AdminOperationStore } from '../src/admin/admin-operation.store.js';
@@ -16,6 +17,7 @@ import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
+import { onTestFinished } from 'vitest';
 import { Account } from '../src/identity/account.entity.js';
 import { IdentityModule } from '../src/identity/identity.module.js';
 import { PostgresSessionStore } from '../src/identity/postgres-session.store.js';
@@ -52,6 +54,10 @@ describe('Identity HTTP', () => {
   };
   const findAccounts = vi.fn();
   const snapshot = vi.fn();
+  const policyOperation =
+    vi.fn<
+      import('../src/rate-limit/redis-quota.store.js').RedisQuotaStore['policyOperation']
+    >();
   const currentWindowEnd = vi.fn<() => Promise<number>>();
 
   beforeAll(async () => {
@@ -67,6 +73,7 @@ describe('Identity HTTP', () => {
         admit,
         currentWindowEnd,
         snapshot,
+        policyOperation,
         resetReceipt: async () => {
           throw new Error('quota unavailable');
         },
@@ -258,6 +265,10 @@ describe('Identity HTTP', () => {
       sampledAt: Date.parse(windowEnd) - 1000,
       used: [95],
       bonus: [25],
+      base: [100],
+      pause: [0],
+      baseVersions: [ZERO_POLICY_VERSION],
+      pauseVersions: [ZERO_POLICY_VERSION],
     });
     await list('?limit=1')
       .set('Cookie', adminCookie)
@@ -265,7 +276,18 @@ describe('Identity HTTP', () => {
       .expect('Cache-Control', 'no-store')
       .expect(200, {
         accounts: [
-          { ...first, used: 95, bonus: 25, remaining: 30, effectiveQuota: 125 },
+          {
+            ...first,
+            used: 95,
+            bonus: 25,
+            baseLimit: 100,
+            baseVersion: ZERO_POLICY_VERSION,
+            pauseVersion: ZERO_POLICY_VERSION,
+            paused: false,
+            pausedUntil: null,
+            remaining: 30,
+            effectiveQuota: 125,
+          },
         ],
         nextCursor: first.id,
         windowEnd,
@@ -286,13 +308,28 @@ describe('Identity HTTP', () => {
       sampledAt: Date.parse(windowEnd) - 1000,
       used: [0],
       bonus: [0],
+      base: [100],
+      pause: [0],
+      baseVersions: [ZERO_POLICY_VERSION],
+      pauseVersions: [ZERO_POLICY_VERSION],
     });
     await list('?after=' + first.id)
       .set('Cookie', adminCookie)
       .set(expectedAdmin, admin.id)
       .expect(200, {
         accounts: [
-          { ...second, used: 0, bonus: 0, remaining: 100, effectiveQuota: 100 },
+          {
+            ...second,
+            used: 0,
+            bonus: 0,
+            baseLimit: 100,
+            baseVersion: ZERO_POLICY_VERSION,
+            pauseVersion: ZERO_POLICY_VERSION,
+            paused: false,
+            pausedUntil: null,
+            remaining: 100,
+            effectiveQuota: 100,
+          },
         ],
         nextCursor: null,
         windowEnd,
@@ -313,6 +350,152 @@ describe('Identity HTTP', () => {
       .set(expectedAdmin, admin.id)
       .expect('Cache-Control', 'no-store')
       .expect(503);
+    expect(admit).not.toHaveBeenCalled();
+  });
+
+  it('binds policy mutations and pending status to the authenticated admin', async () => {
+    onTestFinished(() => {
+      for (const mock of Object.values(audit)) mock.mockReset();
+      policyOperation.mockReset();
+    });
+
+    const operationId = '62dbcb2b-b1ac-450f-8db4-5cf9f2121cf2';
+    const server = request(app.getHttpServer());
+    const route = '/admin/accounts/' + user.id;
+    const adminCookie =
+      (await signIn(admin.email)).get('Set-Cookie')?.[0] ?? '';
+    const userCookie = (await signIn(user.email)).get('Set-Cookie')?.[0] ?? '';
+    const otherCookie =
+      (await signIn(otherAdmin.email)).get('Set-Cookie')?.[0] ?? '';
+    for (const mock of Object.values(audit)) mock.mockReset();
+    policyOperation.mockReset();
+    const pause = () =>
+      server.post(route + '/pause-throttling').send({
+        operationId,
+        expectedVersion: ZERO_POLICY_VERSION,
+        pause: { mode: 'indefinite' },
+      });
+    await pause().expect('Cache-Control', 'no-store').expect(401);
+    await pause().set('Cookie', userCookie).expect(403);
+    await pause()
+      .set('Cookie', adminCookie)
+      .set(expectedAdmin, otherAdmin.id)
+      .expect(403);
+    const crossOrigin = await pause()
+      .set('Cookie', adminCookie)
+      .set(expectedAdmin, admin.id)
+      .set('Origin', 'http://different.example.test');
+    expect([401, 403]).toContain(crossOrigin.status);
+    await server
+      .post(route + '/pause-throttling')
+      .set('Cookie', adminCookie)
+      .set(expectedAdmin, admin.id)
+      .send({
+        operationId,
+        expectedVersion: ZERO_POLICY_VERSION,
+        pause: {
+          mode: 'duration',
+          minutes: 10081,
+          sampledAt: Date.parse('2026-12-07T18:00:00.000Z'),
+        },
+      })
+      .expect(400);
+    expect(audit.insert).not.toHaveBeenCalled();
+
+    const cases = [
+      ['set-base-limit', { action: 'set_base_limit', baseLimit: 50 }],
+      [
+        'pause-throttling',
+        { action: 'pause_throttling', pause: { mode: 'indefinite' } },
+      ],
+      ['resume-throttling', { action: 'resume_throttling' }],
+    ] as const;
+    for (const [path, payload] of cases) {
+      const { action, ...body } = payload;
+      const record = {
+        ...payload,
+        operationId,
+        actorId: admin.id,
+        targetId: user.id,
+        expectedVersion: ZERO_POLICY_VERSION,
+        policyVersion: '0000000000000000001',
+        pausedUntil: null,
+        outcome: 'pending' as const,
+        createdAt: new Date(0),
+        resolvedAt: null,
+      };
+      audit.find.mockResolvedValue(null);
+      audit.targetExists.mockResolvedValue(true);
+      audit.insert.mockResolvedValue(record);
+      policyOperation
+        .mockRejectedValueOnce(new Error('ambiguous reply'))
+        .mockResolvedValueOnce(null);
+      const result = await server
+        .post(route + '/' + path)
+        .set('Cookie', adminCookie)
+        .set(expectedAdmin, admin.id)
+        .set('Origin', origin)
+        .send({ operationId, expectedVersion: ZERO_POLICY_VERSION, ...body })
+        .expect('Cache-Control', 'no-store')
+        .expect(202);
+      expect(result.body).toMatchObject({
+        action,
+        outcome: 'pending',
+        ...body,
+      });
+      expect(policyOperation).toHaveBeenCalledWith(record, 'apply');
+    }
+    const pending = await audit.insert.mock.results.at(-1)?.value;
+    const status = () => server.get('/admin/operations/' + operationId);
+    audit.find.mockResolvedValueOnce(null);
+    await status()
+      .set('Cookie', otherCookie)
+      .set(expectedAdmin, otherAdmin.id)
+      .expect(404);
+    expect(audit.find).toHaveBeenLastCalledWith(operationId, otherAdmin.id);
+    audit.find.mockResolvedValueOnce(pending);
+    policyOperation.mockResolvedValueOnce(null);
+    await status()
+      .set('Cookie', adminCookie)
+      .set(expectedAdmin, admin.id)
+      .expect('Cache-Control', 'no-store')
+      .expect(200);
+    const close = () =>
+      server.post(route + '/close-policy').send({
+        operationId,
+        expectedVersion: ZERO_POLICY_VERSION,
+        action: 'resume_throttling',
+      });
+    await close()
+      .set('Cookie', otherCookie)
+      .set(expectedAdmin, admin.id)
+      .set('Origin', origin)
+      .expect('Cache-Control', 'no-store')
+      .expect(403);
+    const closed = {
+      ...pending,
+      outcome: 'closed' as const,
+      resolvedAt: new Date(1),
+    };
+    audit.find.mockResolvedValueOnce(null);
+    audit.insert.mockResolvedValueOnce(closed);
+    const redisCalls = policyOperation.mock.calls.length;
+    await close()
+      .set('Cookie', adminCookie)
+      .set(expectedAdmin, admin.id)
+      .set('Origin', origin)
+      .expect('Cache-Control', 'no-store')
+      .expect(409);
+    expect(audit.insert).toHaveBeenLastCalledWith({
+      operationId,
+      expectedVersion: ZERO_POLICY_VERSION,
+      action: 'resume_throttling',
+      actorId: admin.id,
+      targetId: user.id,
+      pausedUntil: null,
+      close: true,
+    });
+    expect(policyOperation).toHaveBeenCalledTimes(redisCalls);
     expect(admit).not.toHaveBeenCalled();
   });
 

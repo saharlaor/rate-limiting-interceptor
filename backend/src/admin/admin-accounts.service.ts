@@ -6,7 +6,6 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { MoreThan, type Repository } from 'typeorm';
 import { Account } from '../identity/account.entity.js';
-import { DEFAULT_HOURLY_QUOTA } from '../rate-limit/admit-quota.script.js';
 import { QUOTA_STORE } from '../rate-limit/quota-store.js';
 import type { RedisQuotaStore } from '../rate-limit/redis-quota.store.js';
 
@@ -27,21 +26,34 @@ export class AdminAccountsService {
       take: limit + 1,
     });
     const page = rows.slice(0, limit);
-    const { windowEnd, sampledAt, used, bonus } = await this.quota
-      .snapshot(page.map(({ id }) => id))
-      .catch(() => {
-        throw new ServiceUnavailableException('Unable to read current quota');
-      });
+    const {
+      windowEnd,
+      sampledAt,
+      used,
+      bonus,
+      base,
+      pause,
+      baseVersions,
+      pauseVersions,
+    } = await this.quota.snapshot(page.map(({ id }) => id)).catch(() => {
+      throw new ServiceUnavailableException('Unable to read current quota');
+    });
 
     return {
       accounts: page.map(({ id, email, role }, index) => {
-        const effectiveQuota = DEFAULT_HOURLY_QUOTA + bonus[index];
+        const effectiveQuota = base[index] + bonus[index];
         return {
           id,
           email,
           role,
           used: used[index],
           bonus: bonus[index],
+          baseLimit: base[index],
+          baseVersion: baseVersions[index],
+          pauseVersion: pauseVersions[index],
+          paused: pause[index] !== 0,
+          pausedUntil:
+            pause[index] > 1 ? new Date(pause[index]).toISOString() : null,
           remaining: Math.max(0, effectiveQuota - used[index]),
           effectiveQuota,
         };

@@ -20,6 +20,12 @@ import { AdminPolicy } from '../identity/identity.controller.js';
 import { SameOriginGuard } from '../identity/session-http.config.js';
 import { RateLimitExempt } from '../rate-limit/rate-limit-exempt.decorator.js';
 import { MAX_WINDOW_BONUS } from '../rate-limit/admit-quota.script.js';
+import {
+  baseBody,
+  pauseBody,
+  policyBody,
+  policyDecisionBody,
+} from './policy.schemas.js';
 import type { AdminOperation } from './admin-operation.store.js';
 import { AdminAccountsService } from './admin-accounts.service.js';
 import { ResetUsageService } from './reset-usage.service.js';
@@ -60,9 +66,11 @@ function operationResponse(operation: AdminOperation, response?: Response) {
       expired: 409,
       not_applied: 409,
       cap_exceeded: 409,
+      superseded: 409,
+      closed: 409,
     }[operation.outcome],
   );
-  if (operation.action === 'add_extra_requests') return operation;
+  if (operation.action !== 'reset_usage') return operation;
   const { amount: _amount, ...reset } = operation;
   return reset;
 }
@@ -143,6 +151,98 @@ export class AdminOperationsController {
       ...body,
     });
     return operationResponse(operation, response);
+  }
+
+  @Can(AdminPolicy, 'access')
+  @UseGuards(SameOriginGuard)
+  @RateLimitExempt()
+  @Post('accounts/:targetId/set-base-limit')
+  async setPolicy(
+    @CurrentUser() actor: AccountIdentity,
+    @Headers('x-expected-admin-id') expected: unknown,
+    @Param('targetId', { schema: uuid }) targetId: string,
+    @Body({ schema: baseBody }) body: z.infer<typeof baseBody>,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    checkExpectedAdmin(actor, expected);
+    return operationResponse(
+      await this.operations.changePolicy({
+        actorId: actor.id,
+        targetId,
+        action: 'set_base_limit',
+        ...body,
+      }),
+      response,
+    );
+  }
+
+  @Can(AdminPolicy, 'access')
+  @UseGuards(SameOriginGuard)
+  @RateLimitExempt()
+  @Post('accounts/:targetId/pause-throttling')
+  async pausePolicy(
+    @CurrentUser() actor: AccountIdentity,
+    @Headers('x-expected-admin-id') expected: unknown,
+    @Param('targetId', { schema: uuid }) targetId: string,
+    @Body({ schema: pauseBody }) body: z.infer<typeof pauseBody>,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    checkExpectedAdmin(actor, expected);
+    return operationResponse(
+      await this.operations.changePolicy({
+        actorId: actor.id,
+        targetId,
+        action: 'pause_throttling',
+        ...body,
+      }),
+      response,
+    );
+  }
+
+  @Can(AdminPolicy, 'access')
+  @UseGuards(SameOriginGuard)
+  @RateLimitExempt()
+  @Post('accounts/:targetId/resume-throttling')
+  async resumePolicy(
+    @CurrentUser() actor: AccountIdentity,
+    @Headers('x-expected-admin-id') expected: unknown,
+    @Param('targetId', { schema: uuid }) targetId: string,
+    @Body({ schema: policyBody }) body: z.infer<typeof policyBody>,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    checkExpectedAdmin(actor, expected);
+    return operationResponse(
+      await this.operations.changePolicy({
+        actorId: actor.id,
+        targetId,
+        action: 'resume_throttling',
+        ...body,
+      }),
+      response,
+    );
+  }
+
+  @Can(AdminPolicy, 'access')
+  @UseGuards(SameOriginGuard)
+  @RateLimitExempt()
+  @Post('accounts/:targetId/close-policy')
+  async closePolicy(
+    @CurrentUser() actor: AccountIdentity,
+    @Headers('x-expected-admin-id') expected: unknown,
+    @Param('targetId', { schema: uuid }) targetId: string,
+    @Body({ schema: policyDecisionBody })
+    body: z.infer<typeof policyDecisionBody>,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    checkExpectedAdmin(actor, expected);
+    return operationResponse(
+      await this.operations.closePolicy({
+        ...body,
+        actorId: actor.id,
+        targetId,
+      }),
+      response,
+    );
   }
 
   @Can(AdminPolicy, 'access')

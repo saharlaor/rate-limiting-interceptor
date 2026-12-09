@@ -63,6 +63,15 @@ describe('RateLimitInterceptor', () => {
     ]);
   });
 
+  it('marks a successful bypass at exhausted quota', async () => {
+    admit.mockResolvedValue({ admitted: true, bypassed: true, remaining: 0 });
+    await firstValueFrom(await interceptor.intercept(context(), next));
+    expect(header.mock.calls).toEqual([
+      ['x-count', 0],
+      ['x-rate-limit-status', 'paused'],
+    ]);
+  });
+
   it('keeps the charge when downstream fails and omits the success header', async () => {
     admit.mockResolvedValue({ admitted: true, remaining: 99 });
     next.handle.mockReturnValue(throwError(() => new Error('downstream')));

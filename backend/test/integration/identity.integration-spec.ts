@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { AdminOperationStore } from '../../src/admin/admin-operation.store.js';
+import { ZERO_POLICY_VERSION } from '../../src/rate-limit/quota-policy.script.js';
 import { QUOTA_STORE } from '../../src/rate-limit/quota-store.js';
 import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -206,7 +207,7 @@ describe('PostgreSQL identity', () => {
       );
     }
   });
-  it('rejects malformed grant and reset audit rows at the database boundary', async () => {
+  it('rejects malformed grant, reset and pause audit rows at the database boundary', async () => {
     const accounts = database.getRepository(Account);
     const actor = await accounts.findOneByOrFail({ role: 'admin' });
     const operationId = randomUUID();
@@ -227,17 +228,35 @@ describe('PostgreSQL identity', () => {
         await expect(
           insert('add_extra_requests', amount),
         ).rejects.toMatchObject({
-          constraint: 'admin_operations_action_amount',
+          constraint: 'admin_operations_payload_check',
         });
       }
       await expect(insert('reset_usage', 1)).rejects.toMatchObject({
-        constraint: 'admin_operations_action_amount',
+        constraint: 'admin_operations_payload_check',
       });
       await expect(
         insert('reset_usage', null, 'cap_exceeded'),
       ).rejects.toMatchObject({
-        constraint: 'admin_operations_action_amount',
+        constraint: 'admin_operations_payload_check',
       });
+      const audit = new AdminOperationStore(database);
+      for (const milliseconds of [-1, 0, 1]) {
+        const pausedUntil = new Date(milliseconds);
+        await expect(
+          audit.insert({
+            operationId,
+            actorId: actor.id,
+            targetId: actor.id,
+            action: 'pause_throttling',
+            expectedVersion: ZERO_POLICY_VERSION,
+            pause: { mode: 'until', until: pausedUntil.toISOString() },
+            pausedUntil,
+          }),
+        ).rejects.toMatchObject({
+          constraint: 'admin_operations_payload_check',
+        });
+      }
+      expect(await audit.find(operationId)).toBeNull();
       await insert('add_extra_requests', 1_000_000, 'cap_exceeded');
       await expect(
         new AdminOperationStore(database).find(operationId, actor.id),

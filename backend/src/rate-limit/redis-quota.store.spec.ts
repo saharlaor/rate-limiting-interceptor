@@ -1,4 +1,6 @@
+import { ZERO_POLICY_VERSION as version } from './quota-policy.script.js';
 import { SocketTimeoutError } from '@redis/client';
+import type { PolicyWrite } from './quota-policy.js';
 import { RedisQuotaStore } from './redis-quota.store.js';
 
 const { createClient } = vi.hoisted(() => ({ createClient: vi.fn() }));
@@ -29,13 +31,63 @@ describe('RedisQuotaStore', () => {
     vi.useRealTimers();
   });
 
+  it('rejects invalid finite pause encodings before dispatch', async () => {
+    const intent: PolicyWrite = {
+      action: 'pause_throttling',
+      pause: { mode: 'until', until: '1970-01-01T00:00:00.002Z' },
+      actorId: 'actor',
+      targetId: 'target',
+      operationId: 'operation',
+      expectedVersion: version,
+      policyVersion: '0000000000000000001',
+      pausedUntil: null,
+    };
+    for (const pausedUntil of [
+      null,
+      new Date(NaN),
+      new Date(-1),
+      new Date(0),
+      new Date(1),
+    ]) {
+      await expect(
+        store.policyOperation({ ...intent, pausedUntil }, 'apply'),
+      ).rejects.toThrow('Invalid quota policy operation');
+    }
+    expect(client.eval).not.toHaveBeenCalled();
+  });
+
   it('reads the entire page using one Redis evaluation and retains zero usage', async () => {
-    client.eval.mockResolvedValue([3_600_000, 1, 0, 5, 91, 0, 0, 50]);
+    client.eval.mockResolvedValue([
+      3_600_000,
+      1,
+      0,
+      5,
+      100,
+      0,
+      version,
+      version,
+      91,
+      0,
+      90,
+      1,
+      version,
+      version,
+      0,
+      50,
+      100,
+      10,
+      version,
+      version,
+    ]);
     await expect(store.snapshot(['a', 'b', 'c'])).resolves.toEqual({
       windowEnd: 3_600_000,
       sampledAt: 1,
       used: [0, 91, 0],
       bonus: [5, 0, 50],
+      base: [100, 90, 100],
+      pause: [0, 1, 10],
+      baseVersions: [version, version, version],
+      pauseVersions: [version, version, version],
     });
     expect(client.eval).toHaveBeenCalledExactlyOnceWith(
       expect.stringContaining("redis.call('TIME')"),
@@ -43,6 +95,7 @@ describe('RedisQuotaStore', () => {
         keys: ['a', 'b', 'c'].flatMap((id) => [
           'rate-limiting-interceptor:quota:v1:' + id,
           'rate-limiting-interceptor:quota-bonus:v1:' + id,
+          'rate-limiting-interceptor:quota-policy:v1:' + id,
         ]),
         arguments: [],
       },
@@ -51,8 +104,8 @@ describe('RedisQuotaStore', () => {
 
   it.each([
     [[3_600_000, 1, 2], 'snapshot'],
-    [[3_600_000, 1, -1, 0], 'usage'],
-    [[3_600_000, 1, 2, 1_000_001], 'bonus'],
+    [[3_600_000, 1, -1, 0, 100, 0, version, version], 'usage'],
+    [[3_600_000, 1, 2, 1_000_001, 100, 0, version, version], 'bonus'],
   ])(
     'rejects a quota snapshot reply %j with invalid %s',
     async (reply, field) => {
@@ -185,7 +238,9 @@ describe('RedisQuotaStore', () => {
     await vi.advanceTimersByTimeAsync(1000);
     const replacement = {
       ...reader,
-      eval: vi.fn().mockResolvedValue([3_600_000, 1, 1, 0]),
+      eval: vi
+        .fn()
+        .mockResolvedValue([3_600_000, 1, 1, 0, 100, 0, version, version]),
       destroy: vi.fn(),
     };
     createClient.mockReturnValueOnce(replacement);
@@ -194,6 +249,10 @@ describe('RedisQuotaStore', () => {
       sampledAt: 1,
       used: [1],
       bonus: [0],
+      base: [100],
+      pause: [0],
+      baseVersions: [version],
+      pauseVersions: [version],
     });
     store.onModuleDestroy();
     expect(replacement.destroy).toHaveBeenCalledTimes(1);

@@ -1,3 +1,13 @@
+import {
+  overrideUnresolvedPolicy,
+  restoreQuotaPolicy,
+} from '../src/admin/restore-quota-policy.js';
+import {
+  policyKey,
+  ZERO_POLICY_VERSION,
+} from '../src/rate-limit/quota-policy.script.js';
+import { ResetUsageService } from '../src/admin/reset-usage.service.js';
+import type { PolicyIntent } from '../src/rate-limit/quota-policy.js';
 import { AdminOperationStore } from '../src/admin/admin-operation.store.js';
 import { RedisQuotaStore } from '../src/rate-limit/redis-quota.store.js';
 import { grantReceiptKey } from '../src/rate-limit/grant-quota.script.js';
@@ -27,6 +37,7 @@ describe('Shared account quota over HTTP', () => {
     },
   );
   const resetIds = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const policyIds = Array.from({ length: 8 }, () => randomUUID());
   const grantIds = [randomUUID(), randomUUID(), randomUUID()];
   const apps: INestApplication<App>[] = [];
   let database: DataSource;
@@ -76,7 +87,7 @@ describe('Shared account quota over HTTP', () => {
         try {
           await database.query(
             'DELETE FROM admin_operations WHERE operation_id = ANY($1::uuid[])',
-            [[...resetIds, ...grantIds]],
+            [[...resetIds, ...grantIds, ...policyIds]],
           );
           await database
             .getRepository(Account)
@@ -87,7 +98,11 @@ describe('Shared account quota over HTTP', () => {
       }
       if (redis?.isReady)
         await redis.del([
-          ...accounts.flatMap(({ id }) => [quotaKey(id), bonusKey(id)]),
+          ...accounts.flatMap(({ id }) => [
+            quotaKey(id),
+            bonusKey(id),
+            policyKey(id),
+          ]),
           ...grantIds.map(grantReceiptKey),
           ...resetIds.map(resetReceiptKey),
         ]);
@@ -107,6 +122,125 @@ describe('Shared account quota over HTTP', () => {
     await app.listen(0, '127.0.0.1');
     return request(app.getHttpServer());
   }
+
+  it('restores durable policy and fences after isolated Redis policy loss without changing usage', async () => {
+    const audit = new AdminOperationStore(database);
+    const quota = new RedisQuotaStore();
+    const [, , actor, target, another] = accounts;
+    const identity = (index: number, targetId = target.id) => ({
+      operationId: policyIds[index],
+      actorId: actor.id,
+      targetId,
+      expectedVersion: ZERO_POLICY_VERSION,
+    });
+    async function reserve(
+      intent: PolicyIntent,
+      pausedUntil: Date | null = null,
+    ) {
+      const row = await audit.insert({ ...intent, pausedUntil });
+      if (!row || !('policyVersion' in row))
+        throw new Error('Policy reservation missing');
+      return row;
+    }
+    try {
+      const base = await reserve({
+        ...identity(0),
+        action: 'set_base_limit',
+        baseLimit: 23,
+      });
+      const pause = await reserve({
+        ...identity(1),
+        action: 'pause_throttling',
+        pause: { mode: 'indefinite' },
+      });
+      const resume = await reserve({
+        ...identity(2),
+        expectedVersion: pause.policyVersion,
+        action: 'resume_throttling',
+      });
+      const expiry = new Date((await quota.decisionTime()) - 1);
+      const expiredPause = await reserve(
+        {
+          ...identity(3, another.id),
+          action: 'pause_throttling',
+          pause: { mode: 'until', until: expiry.toISOString() },
+        },
+        expiry,
+      );
+      // The finite pause was previously confirmed and has since expired.
+      await audit.resolve(expiredPause.operationId, 'applied');
+      for (const record of [base, pause, resume]) {
+        expect(await quota.policyOperation(record, 'apply')).toBe('applied');
+        await audit.resolve(record.operationId, 'applied');
+      }
+      const unresolved = await reserve({
+        ...identity(4),
+        action: 'pause_throttling',
+        pause: { mode: 'indefinite' },
+      });
+      await quota.admit(target.id);
+      const usageBefore = await redis.get(quotaKey(target.id));
+      await redis.del([policyKey(target.id), policyKey(another.id)]);
+      await expect(restoreQuotaPolicy(audit, quota)).rejects.toThrow(
+        unresolved.operationId,
+      );
+      expect(await redis.get(quotaKey(target.id))).toBe(usageBefore);
+      const override = await overrideUnresolvedPolicy(
+        audit,
+        quota,
+        unresolved.operationId,
+        {
+          ...identity(5),
+          action: 'resume_throttling',
+        },
+      );
+      expect(override.outcome).toBe('applied');
+      expect(await audit.find(unresolved.operationId)).toMatchObject({
+        outcome: 'pending',
+      });
+      await expect(restoreQuotaPolicy(audit, quota)).resolves.toBe(3);
+      await expect(restoreQuotaPolicy(audit, quota)).resolves.toBe(3);
+      expect(await quota.snapshot([target.id, another.id])).toMatchObject({
+        used: [1, 0],
+        base: [23, 100],
+        pause: [0, 0],
+      });
+      expect(await quota.policyOperation(pause, 'restore')).toBe('superseded');
+      expect(await quota.policyOperation(pause, 'apply')).toBe('superseded');
+      const service = new ResetUsageService(audit, quota);
+      const delayed = {
+        ...identity(6),
+        action: 'set_base_limit' as const,
+        baseLimit: 99,
+      };
+      // This ID never reserved before the newer base change went live.
+      expect(await service.changePolicy(delayed)).toMatchObject({
+        outcome: 'superseded',
+      });
+      expect(await service.closePolicy(delayed)).toMatchObject({
+        outcome: 'superseded',
+      });
+      const closed = {
+        ...identity(7),
+        action: 'pause_throttling' as const,
+        pause: { mode: 'indefinite' as const },
+      };
+      expect(await service.closePolicy(closed)).toMatchObject({
+        outcome: 'closed',
+      });
+      expect(await service.changePolicy(closed)).toMatchObject({
+        outcome: 'closed',
+      });
+      expect(await redis.get(quotaKey(target.id))).toBe(usageBefore);
+    } finally {
+      quota.onModuleDestroy();
+      await redis.del([
+        quotaKey(target.id),
+        policyKey(target.id),
+        policyKey(another.id),
+      ]);
+    }
+  });
 
   it('admits exactly 100 of 150 requests across two instances and isolates a second account', async () => {
     const prototype = IdentityController.prototype;

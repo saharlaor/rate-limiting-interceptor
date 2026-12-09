@@ -1,3 +1,4 @@
+import { ZERO_POLICY_VERSION } from '../rate-limit/quota-policy.script.js';
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import type { AdminOperationStore } from './admin-operation.store.js';
 import { ResetUsageService } from './reset-usage.service.js';
@@ -30,6 +31,10 @@ describe('ResetUsageService', () => {
     resolve: vi.fn<AdminOperationStore['resolve']>(),
   };
   const redis = {
+    policyOperation:
+      vi.fn<
+        import('../rate-limit/redis-quota.store.js').RedisQuotaStore['policyOperation']
+      >(),
     currentWindowEnd: vi.fn<() => Promise<number>>(),
     resetUsage: vi.fn<() => Promise<'applied' | 'expired' | 'not_applied'>>(),
     addExtraRequests:
@@ -51,6 +56,144 @@ describe('ResetUsageService', () => {
     redis.currentWindowEnd.mockResolvedValue(pending.windowEnd.getTime());
     redis.resetUsage.mockResolvedValue('applied');
     redis.resetReceipt.mockResolvedValue(null);
+  });
+
+  it('preserves the reserved timed intent after an ambiguous Redis response', async () => {
+    const finite = {
+      actorId: intent.actorId,
+      targetId: intent.targetId,
+      operationId: intent.operationId,
+      action: 'pause_throttling' as const,
+      pause: { mode: 'duration' as const, minutes: 15, sampledAt: 100_000 },
+      expectedVersion: ZERO_POLICY_VERSION,
+    };
+    const pausedUntil = new Date(1_000_000);
+    const reserved = {
+      ...finite,
+      pausedUntil,
+      policyVersion: '0000000000000000001',
+      createdAt: new Date(0),
+      resolvedAt: null,
+      outcome: 'pending' as const,
+    };
+    audit.insert.mockResolvedValue(reserved);
+    redis.policyOperation
+      .mockRejectedValueOnce(new Error('lost reply'))
+      .mockResolvedValueOnce(null);
+    await expect(service.changePolicy(finite)).resolves.toEqual(reserved);
+    expect(audit.insert).toHaveBeenCalledExactlyOnceWith({
+      ...finite,
+      pausedUntil,
+    });
+    audit.find.mockResolvedValue(reserved);
+    const confirmed = {
+      ...reserved,
+      resolvedAt: new Date(1),
+      outcome: 'applied' as const,
+    };
+    audit.resolve.mockResolvedValue(confirmed);
+    redis.policyOperation.mockResolvedValue('applied');
+    await expect(
+      service.changePolicy({
+        ...finite,
+        pause: { mode: 'until', until: pausedUntil.toISOString() },
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    await expect(
+      service.status(finite.operationId, finite.actorId),
+    ).resolves.toEqual(confirmed);
+    expect(redis.policyOperation.mock.calls).toEqual([
+      [reserved, 'apply'],
+      [reserved, 'inspect'],
+      [reserved, 'inspect'],
+    ]);
+  });
+
+  it.each([true, false])(
+    'reconciles policy close races (close wins: %s)',
+    async (closeWins) => {
+      const policy = {
+        operationId: intent.operationId,
+        targetId: intent.targetId,
+        actorId: intent.actorId,
+        expectedVersion: ZERO_POLICY_VERSION,
+        action: 'resume_throttling' as const,
+      };
+      const winner = {
+        ...policy,
+        policyVersion: '0000000000000000001',
+        pausedUntil: null,
+        createdAt: new Date(0),
+        resolvedAt: closeWins ? new Date(0) : null,
+        outcome: closeWins ? ('closed' as const) : ('pending' as const),
+      };
+      redis.policyOperation.mockResolvedValue(null);
+      // The winner becomes visible after the loser's initial lookup.
+      audit.find.mockResolvedValueOnce(null).mockResolvedValue(winner);
+      if (closeWins) {
+        audit.insert.mockRejectedValueOnce(new Error('lost close response'));
+        await expect(service.closePolicy(policy)).rejects.toMatchObject({
+          status: 503,
+        });
+        await expect(service.changePolicy(policy)).resolves.toEqual(winner);
+        await expect(
+          service.status(policy.operationId, policy.actorId),
+        ).resolves.toEqual(winner);
+        await expect(service.closePolicy(policy)).resolves.toEqual(winner);
+        expect(redis.policyOperation).not.toHaveBeenCalled();
+      } else {
+        audit.insert.mockResolvedValueOnce(null);
+        await expect(service.closePolicy(policy)).resolves.toEqual(winner);
+        expect(redis.policyOperation).toHaveBeenCalledExactlyOnceWith(
+          winner,
+          'inspect',
+        );
+      }
+      expect(audit.insert).toHaveBeenCalledExactlyOnceWith({
+        ...policy,
+        close: true,
+        pausedUntil: null,
+      });
+      await expect(
+        service.closePolicy({ ...policy, actorId: 'other' }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(audit.resolve).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps the original duration deadline when a failed reservation is retried', async () => {
+    const policy = {
+      operationId: intent.operationId,
+      actorId: intent.actorId,
+      targetId: intent.targetId,
+      action: 'pause_throttling' as const,
+      pause: { mode: 'duration' as const, sampledAt: 100_000, minutes: 1 },
+      expectedVersion: ZERO_POLICY_VERSION,
+    };
+    const reservation = { ...policy, pausedUntil: new Date(160_000) };
+    const row = {
+      ...reservation,
+      policyVersion: '0000000000000000001',
+      outcome: 'pending' as const,
+      createdAt: new Date(0),
+      resolvedAt: null,
+    };
+    const expired = {
+      ...row,
+      outcome: 'expired' as const,
+      resolvedAt: new Date(160_001),
+    };
+    audit.insert
+      .mockRejectedValueOnce(new Error('rolled back'))
+      .mockResolvedValueOnce(row);
+    await expect(service.changePolicy(policy)).rejects.toMatchObject({
+      status: 503,
+    });
+    redis.policyOperation.mockResolvedValueOnce('expired');
+    audit.resolve.mockResolvedValueOnce(expired);
+    await expect(service.changePolicy(policy)).resolves.toEqual(expired);
+    expect(audit.insert.mock.calls).toEqual([[reservation], [reservation]]);
+    expect(redis.policyOperation).toHaveBeenCalledExactlyOnceWith(row, 'apply');
   });
 
   it('reconciles a capped grant and rejects changed amounts and cross-action reuse', async () => {

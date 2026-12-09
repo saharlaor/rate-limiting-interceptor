@@ -69,6 +69,8 @@ export class RateLimitInterceptor implements NestInterceptor {
           response.statusCode < 300
         ) {
           response.setHeader('x-count', decision.remaining);
+          if (decision.bypassed)
+            response.setHeader('x-rate-limit-status', 'paused');
         }
       }),
     );

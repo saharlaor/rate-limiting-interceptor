@@ -134,12 +134,16 @@ Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
 ## Hourly account quota
 
 `GET /limited` is the demo route. Sign in through `POST /auth/sign-in` and
-send the session cookie with the request. Covered HTTP routes share 100
-admissions per authenticated account in each fixed UTC hour. Successful covered
+send the session cookie with the request. Covered HTTP routes share the account’s
+effective quota in each fixed UTC hour. The base defaults to 100 and any
+active window bonus adds to it. Successful covered
 responses include `x-count` with the remaining quota from that admission,
 including `0` on the last slot. Exhaustion returns `429` with a UTC `retryAt`
 and a whole-second `Retry-After` rounded up to the boundary. An admitted
-request consumes a slot before validation or handler execution.
+request consumes a slot before validation or handler execution. An active
+per-account pause bypasses quota charging and enforcement. Successful bypasses
+also return `x-rate-limit-status: paused`; their `x-count` reflects the unchanged
+quota balance, which can be zero. The session is still required.
 
 `@RateLimitExempt()` marks auth, liveness, readiness, and admin routes.
 Authentication and authorization still run for routes that require them.
@@ -150,12 +154,8 @@ A missing or uncertain admission decision returns `503` without executing
 the handler. After a connection failure, a later request can reconnect after
 a one-second cooldown. Ambiguous writes are never replayed.
 
-Known Redis state-loss detection and recovery are a later slice under Q5c/Q5d
-in [DECISIONS.md](../DECISIONS.md). That contract requires affected covered
-traffic to receive `503` until state is verified or the affected hour ends
-and surviving policy is recovered. Quota overrides, pause and other admin
-mutations, activity history, analytics, sockets, and frontend work are later
-slices.
+Known Redis loss requires the [offline recovery procedure](#offline-policy-restore-after-known-redis-loss)
+before covered traffic can resume.
 
 ### Supervisor verification
 
@@ -193,24 +193,27 @@ service running and `TEST_REDIS_PORT` exported.
 ## Admin quota controls
 
 Apply the backend migrations before serving admin traffic. Deploy the same
-revision to every API replica before enabling grants. The existing usage keys
-and reset receipts remain readable. Older replicas do not enforce bonuses, so
-mixed-version traffic is unsupported.
+revision to every API replica before enabling policy changes. Existing usage,
+bonuses, and reset and grant receipts remain readable. Mixed versions enforce
+different policy, so deploy while covered traffic is stopped.
 
 The `admin_operations` table records the globally unique operation ID, actor,
-target, action, original UTC window end, outcome, and creation and resolution
-times. Grants also record their amount. Foreign keys preserve audit references.
+target, action, outcome, and creation and resolution times. Resets and grants
+record their original UTC window end. Grants also record their amount. Policy
+operations record a version and the original action payload, plus the normalized
+UTC expiry for a finite pause. Foreign keys preserve audit references.
 Audit rows have no automatic retention cutoff. The grant migration can be
 reverted only while there are no grant rows. Its down migration fails if any
 grant rows exist, including pending and expired ones. If grants have been
 recorded, keep the expanded schema and roll forward with a compatible build
-that understands existing grants and their audit rows.
+that understands existing grants and their audit rows. The policy migration
+also refuses rollback while any policy audit row exists.
 
 ### HTTP contract
 
-These five endpoints require an authenticated admin session, are quota-exempt,
+These endpoints require an authenticated admin session, are quota-exempt,
 and return `Cache-Control: no-store`, including on authorization and validation
-errors. The accounts GET, both POSTs, and operation-status GET require
+errors. The accounts GET, all mutation POSTs, and operation-status GET require
 `X-Expected-Admin-Id` with the UUID of the admin the client expects to be signed
 in. Missing or invalid values return `400`. If the authenticated admin differs
 from the expected admin, the server returns `403` with
@@ -220,14 +223,17 @@ The authenticated principal supplies the audit actor ID.
 - `GET /admin/accounts` returns `200` with `accounts`, `nextCursor`, `windowEnd`,
   and `sampledAt` (Unix milliseconds sampled by Redis in the same read).
   It pages by ascending UUID, with optional `after` and `limit` (1–50,
-  default 20). Each account has `used`, `bonus`, `effectiveQuota` (100 plus
-  the active bonus), and `remaining` (effective quota less usage, floored
-  at zero). A quota snapshot failure returns `503`.
+  default 20). Each account has `used`, `baseLimit`, `bonus`, `effectiveQuota`
+  (base plus active bonus), `remaining` (effective quota less usage, floored at
+  zero), `paused`, and `pausedUntil` (ISO UTC for a finite active pause, otherwise
+  null), and independent `baseVersion` and `pauseVersion` fences. Versions
+  are 19-digit decimal strings, with all zeroes for a field without a decision.
+  A quota snapshot failure returns `503`.
 
 - `GET /admin/quota-window` returns `200` with
   `{"windowEnd":"2026-12-07T18:00:00.000Z"}`, using Redis time. It reads
   no audit records and changes no Redis or PostgreSQL state. Call it when
-  starting a new quota action outside the dashboard.
+  starting a new window-bound action outside the dashboard.
 - `POST /admin/accounts/{targetId}/reset-usage` accepts a JSON body containing
   exactly `operationId` (UUID) and `windowEnd` (canonical UTC hour-end in
   `YYYY-MM-DDTHH:00:00.000Z` form). The target must be an existing account.
@@ -245,20 +251,58 @@ The authenticated principal supplies the audit actor ID.
   `operationId` (canonical lowercase UUID), `windowEnd` (canonical UTC hour-end
   with a four-digit year from 0001 onwards), and `amount` (JSON integer from
   1 to 1,000,000). The same origin, session and target rules apply. Each
-  account's combined bonus is capped at 1,000,000 for the window, keeping the
-  effective quota at or below 1,000,100. A grant adds capacity to the original
+  account's combined bonus is capped at 1,000,000 for the window. A grant adds capacity to the original
   window without changing charged usage. A reset clears usage and preserves
   active extras. Redis expires the bonus at the same UTC boundary as usage.
   Repeating a grant requires the original actor, target, window, action,
   operation ID and amount.
-- `GET /admin/operations/{operationId}` lets the originating admin inspect the
-  PostgreSQL record without a Redis call. It returns `200` with the stored
-  record or `404` if no record is visible to that actor.
+- Policy writes use a canonical lowercase UUID as `operationId` and the
+  account snapshot's matching field fence as `expectedVersion`. Copy
+  `baseVersion` for base changes or `pauseVersion` for either throttling
+  action. Redis compares the fence and applies the write in one evaluation.
+- `POST /admin/accounts/{targetId}/set-base-limit` accepts `operationId`,
+  `expectedVersion` and integer `baseLimit` (1 to 1,000,000). The change
+  applies across windows, preserving usage and bonus. If usage already reaches
+  the new effective limit, further charged requests receive `429`.
+- `POST /admin/accounts/{targetId}/pause-throttling` accepts `operationId`,
+  `expectedVersion` and exactly one of these `pause` objects.
+  - `{ "mode": "duration", "minutes": 15, "sampledAt": 1796664500000 }` uses
+    whole minutes from 1 to 10,080 and the original Redis `sampledAt` from
+    the account snapshot. Expiry is that sample plus the requested minutes.
+  - `{ "mode": "until", "until": "2026-12-07T18:30:00.000Z" }` uses a
+    canonical UTC timestamp from `1970-01-01T00:00:00.002Z` through
+    `9999-12-31T23:59:59.999Z` with exactly three millisecond digits.
+  - `{ "mode": "indefinite" }` stays active until superseded by a new decision.
+  - Redis validates finite deadlines at dispatch. An elapsed deadline yields
+    `expired`. A future duration anchor or a deadline more than seven days
+    ahead yields `not_applied`.
+- `POST /admin/accounts/{targetId}/resume-throttling` accepts only
+  `operationId` and `expectedVersion`. Resume preserves usage, base and
+  bonus and can also establish the inactive state for an enforcing account.
+- `POST /admin/accounts/{targetId}/close-policy` accepts the exact original
+  policy POST body plus its `action`. It uses the same actor, target and
+  same-origin requirements. A successful close inserts a terminal `closed`
+  row and returns `409` with the operation. A racing reservation and the
+  close contend for the same unique ID. If the policy reserved first, close
+  returns that operation and can reconcile a matching receipt. Any differing
+  actor, target, action, fence or payload returns a conflict. An exact later
+  policy POST sees the tombstone and cannot dispatch.
+- `GET /admin/operations/{operationId}` returns `200` with the originating
+  admin’s operation or `404` if it is invisible to that actor. For a pending
+  policy operation it can confirm a matching Redis receipt and record the
+  result in PostgreSQL. Status never dispatches a quota mutation. Window
+  operation status continues to read PostgreSQL only.
 
-Both POSTs and the operation-status GET return the same discriminated operation
+All mutations and the operation-status GET return a discriminated operation
 shape. Reset uses `action: "reset_usage"` and omits `amount`. Grant uses
 `action: "add_extra_requests"` and includes the integer `amount` for every outcome.
 The window runs from one hour before `windowEnd` up to that timestamp, exclusive.
+Policy operations omit `windowEnd` and `amount`. They use
+`set_base_limit`, `pause_throttling`, or `resume_throttling`, include a
+19-digit `policyVersion` and `expectedVersion` strings and nullable
+`pausedUntil`, and echo the action-specific `baseLimit` or `pause`.
+PostgreSQL keeps the original intent and its fixed absolute expiry. Preserve
+every original field across recovery, including the Redis sample for durations.
 
 ```json
 {
@@ -273,14 +317,14 @@ The window runs from one hour before `windowEnd` up to that timestamp, exclusive
 }
 ```
 
-| POST status                | Meaning                                                                                                                                                                                                                                                                                                                                                                   |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `200`                      | `applied`. Redis confirmed the action and PostgreSQL recorded the outcome. Zero prior charges count as a successful reset.                                                                                                                                                                                                                                                |
-| `202`                      | `pending`. PostgreSQL confirmed a pending row and the outcome could not yet be verified in both stores.                                                                                                                                                                                                                                                                   |
-| `409` with an operation    | `expired` means Redis proved the original window elapsed before dispatch could apply. `not_applied` means dispatch stopped before handing off the Redis command, or Redis rejected a grant for a future window. `cap_exceeded` means the grant would exceed the combined bonus cap and Redis left the bonus unchanged. Exact retries return that same recorded rejection. |
-| `409` with a Nest error    | The ID is already bound to a different intent, or the requested window is invalid for a new operation. Fresh resets require the current window at preflight. Grants reserve in PostgreSQL before calling Redis. Redis then records `expired` for a past window or `not_applied` for a future window.                                                                      |
-| `400`, `401`, `403`, `404` | Invalid input, missing or ignored session credentials, denied role or write headers, or missing target, respectively.                                                                                                                                                                                                                                                     |
-| `503`                      | `Unable to verify admin operation`. The service could not verify the operation or prepare a confirmed pending record for dispatch. Inspect or retry the exact original intent.                                                                                                                                                                                            |
+| POST status                | Meaning                                                                                                                                                                                                                                                                                                                                                                                            |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `200`                      | `applied`. Redis confirmed the action and PostgreSQL recorded the outcome. Zero prior charges count as a successful reset.                                                                                                                                                                                                                                                                         |
+| `202`                      | `pending`. PostgreSQL confirmed a pending row and the outcome could not yet be verified in both stores.                                                                                                                                                                                                                                                                                            |
+| `409` with an operation    | `expired` means Redis observed the original window or finite pause deadline had elapsed. `not_applied` means confirmed non-dispatch or failed Redis time validation. `cap_exceeded` means the grant would exceed the combined bonus cap. `superseded` means the original policy fence no longer matched the live field. `closed` means a close won the reservation and the policy cannot dispatch. |
+| `409` with a Nest error    | The ID is already bound to a different intent, or the requested window is invalid for a new operation. Fresh resets require the current window at preflight. Grants reserve in PostgreSQL before calling Redis. Redis then records `expired` for a past window or `not_applied` for a future window.                                                                                               |
+| `400`, `401`, `403`, `404` | Invalid input, missing or ignored session credentials, denied role or write headers, or missing target, respectively.                                                                                                                                                                                                                                                                              |
+| `503`                      | `Unable to verify admin operation`. The service could not verify the operation or prepare a confirmed pending record for dispatch. Inspect or retry the exact original intent.                                                                                                                                                                                                                     |
 
 All GETs return `401` for missing credentials and `403` for a denied role.
 The status GET also returns `400` for invalid IDs and `503` when PostgreSQL
@@ -302,6 +346,8 @@ and exact body, even if the current hour has changed. For a grant, use
 ```
 
 ### Operator reconciliation
+
+For reset and grant operations:
 
 1. Retrieve the operation by ID using the originating admin's active session
    and that admin's ID in `X-Expected-Admin-Id`. Investigate under any other
@@ -344,5 +390,84 @@ the quota client's receipt cleanup permissions and the deployment's
 `noeviction` policy. Admission and the batched snapshot validate the same
 bonus encoding, including the absolute expiry of an active key.
 
-Base-limit editing, pause/resume, background reconciliation, request history,
-analytics, WebSockets, and Redis state-loss detection and recovery are deferred.
+For a pending or unknown policy, start with **Check status** in the
+original admin session. Status reads the audit and can record a matching
+Redis receipt. A missing row or receipt leaves the outcome unknown.
+**Close if not received** submits only the close request. If the close
+response is lost, check the same ID or repeat the close with the saved intent.
+A subsequent lookup can confirm a tombstone, a reservation, or its proven
+outcome.
+
+Redis stores independent base and pause fences in a per-user hash. A finite
+pause's version-qualified marker uses Redis 8 `HSETEX PXAT` with the original
+deadline. Admission and snapshots recognize only the committed fence's
+marker. The marker is written first, then one `HSET` commits the fence and
+receipt together. A command error before the commit can leave an inert
+marker that expires on its own. Redis field expiry removes the live bypass
+while retaining the fence and nonexpiring receipt. An admission or snapshot
+that samples a time at or after expiry also removes the matching marker.
+[Redis HSETEX](https://redis.io/docs/latest/commands/hsetex/) · [Redis HPEXPIRETIME](https://redis.io/docs/latest/commands/hpexpiretime/)
+
+### Offline policy restore after known Redis loss
+
+1. Route covered traffic to a maintenance response (`503`) or stop access
+   altogether. Stop and drain **every API replica** and prevent the service
+   manager or orchestrator from restarting them. Block direct API access too.
+   Keep PostgreSQL and the intended Redis instance available only to the
+   authorized operator and stop other writers to them. The CLI flag acknowledges
+   this procedure; it cannot detect replicas or close ingress.
+2. If current-hour counters or bonuses were lost or cannot be verified,
+   keep covered traffic closed until they are restored and verified or the
+   affected UTC hour has ended according to Redis. Policy restore does not
+   rebuild or clear either hourly key. Restore a verified Redis backup first
+   if one is available.
+3. Apply the migrations and run the tool using the intended stores. From
+   the repository root with the default private Compose services running,
+   use the `db-tools` service on the data network. Keep API replicas stopped.
+
+   ```sh
+   docker compose run --rm --no-deps --build -e REDIS_URL=redis://redis:6379 \
+     db-tools db:restore-policy -- --all-api-replicas-stopped
+   ```
+
+   Outside Compose, set `REDIS_URL` explicitly and supply the intended
+   PostgreSQL settings, then run
+   `npm --prefix backend run db:restore-policy -- --all-api-replicas-stopped`.
+   The tool verifies the Redis connection even on an empty policy audit. It
+   restores the latest proven decision per field in bounded batches. Expired
+   pauses restore as fences. For an active finite pause, an existing matching
+   fence must have a version-qualified marker expiring at the exact recorded
+   deadline, checked with Redis field expiry. Restore creates an active marker
+   only when the pause fence is missing. If restore reports a mismatch, keep
+   traffic closed and investigate the surviving Redis state or recover from a
+   trusted backup before rerunning.
+   An error can leave earlier fields restored.
+
+4. The tool reconciles a pending row only with a matching Redis receipt.
+   If it reports an unresolved ID, inspect surviving evidence or recover
+   from a trusted backup. If there is no proof and an authorized operator
+   makes a new decision for that same target and field, run the override
+   command while still quiesced. Use the reported ID, an existing admin
+   account, the target account and a fresh operation UUID. For example, a
+   new decision to resume throttling uses the pause field.
+
+   ```sh
+   docker compose run --rm --no-deps -e REDIS_URL=redis://redis:6379 \
+     db-tools db:restore-policy -- --all-api-replicas-stopped \
+     --override-unresolved "$OLD_ID" "$ADMIN_ID" "$TARGET_ID" \
+     '{"operationId":"62dbcb2b-b1ac-450f-8db4-5cf9f2121cf2","action":"resume_throttling"}'
+   ```
+
+   Substitute a fresh UUID. For a base decision use `set_base_limit` and
+   `baseLimit`. For a pause use `pause_throttling` and an indefinite or
+   canonical UTC `until` pause (duration input requires a Redis time sample).
+   The tool reads the current fence and dispatches a new, higher-version
+   audited operation. The historical row stays pending. If proof is present,
+   run normal restore to reconcile it. If the override is unconfirmed or
+   any command reports a conflict or fails, keep traffic closed. Inspect
+   the reported operation and rerun normal restore to check for proof.
+
+5. Confirm recovery only after a full restore completes successfully,
+   including after an override, and the independent hourly usage and bonus
+   requirement in step 2 is satisfied. Reopen traffic only then. Normal
+   healthy restarts use persisted Redis state.

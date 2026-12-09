@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import {
+  act,
   cleanup,
   render,
   screen,
@@ -22,6 +23,7 @@ const account = {
   role: 'user',
 };
 const fetchMock = vi.fn<typeof fetch>();
+const version = '0000000000000000000';
 const windowEnd = '2099-12-08T12:00:00.000Z';
 
 function page(
@@ -29,6 +31,7 @@ function page(
   end = windowEnd,
   sampledAt = Date.parse(end) - 60_000,
   bonus = 0,
+  pausedUntil: string | null = null,
 ) {
   return Response.json({
     accounts: [
@@ -36,6 +39,11 @@ function page(
         ...account,
         used,
         bonus,
+        baseLimit: 100,
+        baseVersion: version,
+        pauseVersion: version,
+        paused: pausedUntil !== null,
+        pausedUntil,
         remaining: 100 + bonus - used,
         effectiveQuota: 100 + bonus,
       },
@@ -263,7 +271,7 @@ it.each([
     .mockResolvedValueOnce(Response.json(admin))
     .mockResolvedValueOnce(page(95));
   render(<App />);
-  await screen.findByText(/Reset recovery storage is unavailable/);
+  await screen.findByText(/Operation recovery storage is unavailable/);
   expect(screen.queryByRole('button', { name: 'Check status' })).toBeNull();
   expect(
     (
@@ -636,4 +644,237 @@ it('retains a grant record with a malformed amount without sending an operation 
   expect(screen.queryByRole('button', { name: 'Check status' })).toBeNull();
   expect(fetchMock).toHaveBeenCalledTimes(2);
   expect(sessionStorage.getItem(storageKey)).toBe(raw);
+});
+
+it('recovers an ambiguous timed pause by status after reload and refreshes at its cross-hour expiry', async () => {
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(page(100))
+    .mockRejectedValueOnce(new TypeError('Offline'))
+    .mockResolvedValueOnce(page(100));
+  const user = userEvent.setup();
+  const view = render(<App />);
+  await user.click(
+    await screen.findByRole('button', {
+      name: 'Pause throttling for ' + account.email,
+    }),
+  );
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Pause throttling',
+  });
+  expect(dialog.textContent).toContain(account.email);
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Confirm pause throttling' }),
+  );
+  await screen.findByText(/Quota policy outcome is unknown/);
+  const body = JSON.parse(String(fetchMock.mock.calls[2][1]?.body));
+  expect(body).toEqual({
+    operationId: expect.any(String),
+    expectedVersion: version,
+    pause: {
+      mode: 'duration',
+      minutes: 15,
+      sampledAt: Date.parse(windowEnd) - 60_000,
+    },
+  });
+  expect(fetchMock.mock.calls[2][0]).toBe(
+    '/api/admin/accounts/' + account.id + '/pause-throttling',
+  );
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+  view.unmount();
+
+  const nextWindow = '2099-12-08T13:00:00.000Z';
+  const expiry = '2099-12-08T12:14:00.000Z';
+  const confirmed = {
+    ...body,
+    actorId: admin.id,
+    targetId: account.id,
+    action: 'pause_throttling',
+    outcome: 'applied',
+    pausedUntil: expiry,
+  };
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(page(100, nextWindow))
+    .mockResolvedValueOnce(
+      Response.json({ ...confirmed, pause: { mode: 'until', until: expiry } }),
+    )
+    .mockResolvedValueOnce(page(100, nextWindow))
+    .mockResolvedValueOnce(Response.json(confirmed))
+    .mockResolvedValueOnce(
+      page(100, nextWindow, Date.parse(expiry) - 500, 0, expiry),
+    )
+    .mockResolvedValueOnce(page(100, nextWindow, Date.parse(expiry)));
+  render(<App />);
+  await screen.findByText('Exceeded');
+  expect(fetchMock).toHaveBeenCalledTimes(6);
+  await user.click(screen.getByRole('button', { name: 'Check status' }));
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(8));
+  expect(sessionStorage.getItem(storageKey)).not.toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Check status' }));
+  await screen.findByText('Paused');
+  expect(screen.getByText('0 / 100 remaining')).toBeTruthy();
+  expect(screen.getByText('100% used')).toBeTruthy();
+  expect(screen.getByText('Paused until 2099-12-08 12:14:00 UTC')).toBeTruthy();
+  expect(
+    screen.getByRole('button', {
+      name: 'Resume throttling for ' + account.email,
+    }),
+  ).toBeTruthy();
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
+  expect(fetchMock.mock.calls[8]).toEqual([
+    '/api/admin/operations/' + body.operationId,
+    expect.objectContaining({ headers: { 'X-Expected-Admin-Id': admin.id } }),
+  ]);
+  await screen.findByText('Exceeded', {}, { timeout: 2000 });
+  expect(fetchMock).toHaveBeenCalledTimes(11);
+});
+
+it('closes an unreceived policy with the exact saved intent after a lost close response', async () => {
+  const {
+    email: _email,
+    targetId: _targetId,
+    ...body
+  } = {
+    email: account.email,
+    targetId: account.id,
+    operationId: '62dbcb2b-b1ac-450f-8db4-5cf9f2121cf2',
+    action: 'set_base_limit',
+    expectedVersion: version,
+    baseLimit: 55,
+  };
+  const raw = JSON.stringify({
+    ...body,
+    email: account.email,
+    targetId: account.id,
+  });
+  sessionStorage.setItem(storageKey, raw);
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(page(5))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(page(6))
+    .mockRejectedValueOnce(new Error('close response lost'))
+    .mockResolvedValueOnce(page(7))
+    .mockResolvedValueOnce(
+      Response.json({
+        ...body,
+        actorId: admin.id,
+        targetId: account.id,
+        outcome: 'closed',
+      }),
+    )
+    .mockResolvedValueOnce(page(8));
+  render(<App />);
+  const user = userEvent.setup();
+  const status = await screen.findByRole('button', { name: 'Check status' });
+  await user.click(status);
+  await screen.findByText('94 / 100 remaining');
+  expect(sessionStorage.getItem(storageKey)).toBe(raw);
+
+  await user.click(
+    screen.getByRole('button', { name: 'Close if not received' }),
+  );
+  await screen.findByText('93 / 100 remaining');
+  expect(sessionStorage.getItem(storageKey)).toBe(raw);
+  expect(fetchMock.mock.calls[4][0]).toBe(
+    '/api/admin/accounts/' + account.id + '/close-policy',
+  );
+  expect(JSON.parse(String(fetchMock.mock.calls[4][1]?.body))).toEqual(body);
+
+  await user.click(status);
+  await screen.findByText(/closed before it was received/);
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
+  expect(
+    fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST'),
+  ).toHaveLength(1);
+});
+
+it('keeps a focused grant dialog open across pause expiry in the same window', async () => {
+  const expiry = Date.parse(windowEnd) - 5000;
+  let finishRefresh!: (response: Response) => void;
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(
+      page(5, windowEnd, expiry - 700, 0, new Date(expiry).toISOString()),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishRefresh = resolve;
+        }),
+    );
+  render(<App />);
+  const user = userEvent.setup();
+  await user.click(
+    await screen.findByRole('button', {
+      name: 'Add extra requests for ' + account.email,
+    }),
+  );
+  const dialog = await screen.findByRole('dialog');
+  const input = within(dialog).getByRole('textbox', { name: 'Extra requests' });
+  const confirm = within(dialog).getByRole<HTMLButtonElement>('button', {
+    name: 'Confirm extra requests',
+  });
+  await user.type(input, '12');
+  expect(confirm.getAttribute('aria-disabled')).toBe('false');
+  await waitFor(() =>
+    expect(confirm.getAttribute('aria-disabled')).toBe('true'),
+  );
+  expect(screen.getByRole('dialog')).toBe(dialog);
+  expect(document.activeElement).toBe(input);
+  await waitFor(() => expect(finishRefresh).toBeDefined());
+  finishRefresh(page(6, windowEnd, expiry));
+  await waitFor(() =>
+    expect(confirm.getAttribute('aria-disabled')).toBe('false'),
+  );
+  expect((input as HTMLInputElement).value).toBe('12');
+  expect(document.activeElement).toBe(input);
+});
+
+it('refreshes a snapshot on reconnect without retrying a saved policy', async () => {
+  let finishEarlier!: (response: Response) => void;
+  let finishReconnect!: (response: Response) => void;
+  sessionStorage.setItem(
+    storageKey,
+    JSON.stringify({
+      email: account.email,
+      targetId: account.id,
+      operationId: '62dbcb2b-b1ac-450f-8db4-5cf9f2121cf2',
+      action: 'resume_throttling',
+      expectedVersion: version,
+    }),
+  );
+  fetchMock
+    .mockResolvedValueOnce(Response.json(admin))
+    .mockResolvedValueOnce(page(5))
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishEarlier = resolve;
+        }),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishReconnect = resolve;
+        }),
+    );
+  render(<App />);
+  await screen.findByText('95 / 100 remaining');
+  await userEvent.click(screen.getByRole('button', { name: 'Refresh quotas' }));
+  await waitFor(() => expect(finishEarlier).toBeDefined());
+  act(() => window.dispatchEvent(new Event('offline')));
+  expect(screen.queryByText(account.email)).toBeNull();
+  act(() => window.dispatchEvent(new Event('online')));
+  await waitFor(() => expect(finishReconnect).toBeDefined());
+  await act(async () => finishEarlier(page(7)));
+  expect(screen.queryByText(account.email)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Check status' })).toBeNull();
+  await act(async () => finishReconnect(page(6)));
+  await screen.findByText('94 / 100 remaining');
+  expect(screen.getByRole('button', { name: 'Check status' })).toBeTruthy();
+  expect(
+    fetchMock.mock.calls.every(([, init]) => init?.method !== 'POST'),
+  ).toBe(true);
 });

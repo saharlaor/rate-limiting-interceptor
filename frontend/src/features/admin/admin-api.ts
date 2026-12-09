@@ -3,6 +3,11 @@ import type { Account } from '../auth/auth-api';
 interface AccountQuota extends Account {
   used: number;
   bonus: number;
+  baseLimit: number;
+  baseVersion: string;
+  pauseVersion: string;
+  paused: boolean;
+  pausedUntil: string | null;
   remaining: number;
   effectiveQuota: number;
 }
@@ -18,15 +23,102 @@ interface OperationTarget {
   operationId: string;
   targetId: string;
   email: string;
-  windowEnd: string;
 }
+
+export type PauseIntent =
+  | { mode: 'duration'; minutes: number; sampledAt: number }
+  | { mode: 'until'; until: string }
+  | { mode: 'indefinite' };
 
 export type AdminIntent = OperationTarget &
   (
-    { action: 'reset_usage' } | { action: 'add_extra_requests'; amount: number }
+    | { action: 'reset_usage'; windowEnd: string }
+    | { action: 'add_extra_requests'; windowEnd: string; amount: number }
+    | { action: 'set_base_limit'; baseLimit: number; expectedVersion: string }
+    | {
+        action: 'pause_throttling';
+        pause: PauseIntent;
+        expectedVersion: string;
+      }
+    | { action: 'resume_throttling'; expectedVersion: string }
   );
 
 export const MAX_WINDOW_BONUS = 1_000_000;
+export const MAX_BASE_LIMIT = 1_000_000;
+export const MAX_PAUSE_MINUTES = 7 * 24 * 60;
+
+export function isBaseLimit(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 1 &&
+    value <= MAX_BASE_LIMIT
+  );
+}
+
+export function isPolicyVersion(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^[0-9]{19}$/.test(value) &&
+    value <= '9223372036854775807'
+  );
+}
+
+export function isPauseIntent(value: unknown): value is PauseIntent {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const size = Object.keys(record).length;
+  if (record.mode === 'indefinite') return size === 1;
+  if (record.mode === 'duration')
+    return (
+      size === 3 &&
+      typeof record.sampledAt === 'number' &&
+      Number.isSafeInteger(record.sampledAt) &&
+      record.sampledAt >= 1 &&
+      record.sampledAt <= 253_402_300_799_999 - MAX_PAUSE_MINUTES * 60_000 &&
+      typeof record.minutes === 'number' &&
+      Number.isSafeInteger(record.minutes) &&
+      record.minutes >= 1 &&
+      record.minutes <= MAX_PAUSE_MINUTES
+    );
+  return size === 2 && record.mode === 'until' && isUtcTimestamp(record.until);
+}
+
+function isUtcTimestamp(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) &&
+    !value.startsWith('0000-') &&
+    Date.parse(value) >= 2 &&
+    new Date(value).toISOString() === value
+  );
+}
+
+function matchesPause(
+  intent: PauseIntent,
+  operation: { pause?: unknown; pausedUntil?: unknown },
+) {
+  const { pause, pausedUntil } = operation;
+  if (!isPauseIntent(pause) || pause.mode !== intent.mode) return false;
+  if (intent.mode === 'indefinite') return pausedUntil === null;
+  if (!isUtcTimestamp(pausedUntil)) return false;
+  return intent.mode === 'duration'
+    ? pause.mode === 'duration' &&
+        pause.minutes === intent.minutes &&
+        pause.sampledAt === intent.sampledAt &&
+        Date.parse(pausedUntil) === intent.sampledAt + intent.minutes * 60_000
+    : pause.mode === 'until' &&
+        pause.until === intent.until &&
+        pausedUntil === intent.until;
+}
+
+const operationRoutes = {
+  reset_usage: 'reset-usage',
+  add_extra_requests: 'add-extra-requests',
+  set_base_limit: 'set-base-limit',
+  pause_throttling: 'pause-throttling',
+  resume_throttling: 'resume-throttling',
+};
 
 export function isGrantAmount(value: unknown): value is number {
   return (
@@ -143,10 +235,27 @@ export async function getAccounts(
     ) {
       throw new Error('Invalid quota snapshot time');
     }
+    const nextBoundary = page.accounts.reduce((boundary, account) => {
+      if (
+        !isPolicyVersion(account.baseVersion) ||
+        !isPolicyVersion(account.pauseVersion)
+      )
+        throw new Error('Invalid quota policy version');
+      if (account.pausedUntil == null) return boundary;
+      if (
+        !account.paused ||
+        !isUtcTimestamp(account.pausedUntil) ||
+        Date.parse(account.pausedUntil) <= page.sampledAt
+      )
+        throw new Error('Invalid quota pause expiry');
+      return Math.min(boundary, Date.parse(account.pausedUntil));
+    }, end);
     return {
       ...page,
-      remainingMs: () =>
-        remaining -
+      nextBoundary,
+      remainingMs: (boundary = end) =>
+        boundary -
+        page.sampledAt -
         Math.max(performance.now() - started, Date.now() - wallStarted),
     };
   });
@@ -155,17 +264,23 @@ export async function getAccounts(
 export async function resolveOperation(
   actorId: string,
   intent: AdminIntent,
-  mode: 'submit' | 'status',
+  mode: 'submit' | 'status' | 'close',
   signal: AbortSignal,
 ) {
-  const { targetId, operationId, windowEnd, action } = intent;
+  const { targetId, operationId, action } = intent;
+  const windowEnd = 'windowEnd' in intent ? intent.windowEnd : undefined;
+  const baseLimit = action === 'set_base_limit' ? intent.baseLimit : undefined;
+  const pause = action === 'pause_throttling' ? intent.pause : undefined;
   const amount = action === 'add_extra_requests' ? intent.amount : undefined;
+  const expectedVersion =
+    'expectedVersion' in intent ? intent.expectedVersion : undefined;
   const status = mode === 'status';
   const path = status
     ? 'operations/' + encodeURIComponent(operationId)
     : 'accounts/' +
       encodeURIComponent(targetId) +
-      (action === 'reset_usage' ? '/reset-usage' : '/add-extra-requests');
+      '/' +
+      (mode === 'close' ? 'close-policy' : operationRoutes[action]);
   try {
     return await request(
       actorId,
@@ -173,7 +288,8 @@ export async function resolveOperation(
       signal,
       async (response) => {
         if (status && response.status === 404) return 'missing';
-        if (![200, 202, 404, 409].includes(response.status)) return 'unknown';
+        if (![200, 202, 400, 404, 409].includes(response.status))
+          return 'unknown';
         const operation = await response.json();
         if (
           !status &&
@@ -198,7 +314,12 @@ export async function resolveOperation(
           operation.targetId !== targetId ||
           operation.windowEnd !== windowEnd ||
           operation.action !== action ||
-          operation.amount !== amount
+          operation.amount !== amount ||
+          operation.expectedVersion !== expectedVersion ||
+          operation.baseLimit !== baseLimit ||
+          (pause
+            ? !matchesPause(pause, operation)
+            : operation.pause !== undefined)
         ) {
           return 'unknown';
         }
@@ -216,6 +337,14 @@ export async function resolveOperation(
             )
               return 'cap_exceeded';
             break;
+          case 'closed':
+            if (!windowEnd && response.status === (status ? 200 : 409))
+              return 'closed';
+            break;
+          case 'superseded':
+            if (!windowEnd && response.status === (status ? 200 : 409))
+              return 'superseded';
+            break;
           case 'expired':
           case 'not_applied':
             if (response.status === (status ? 200 : 409)) {
@@ -232,7 +361,15 @@ export async function resolveOperation(
         : {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ operationId, windowEnd, amount }),
+            body: JSON.stringify({
+              operationId,
+              action: mode === 'close' ? action : undefined,
+              expectedVersion,
+              windowEnd,
+              amount,
+              baseLimit,
+              pause,
+            }),
           },
     );
   } catch (error) {

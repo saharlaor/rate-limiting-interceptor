@@ -14,6 +14,10 @@ describe('AdminAccountsService', () => {
       sampledAt: 1,
       used: [95],
       bonus: [25],
+      base: [70],
+      pause: [1],
+      baseVersions: ['0000000000000000001'],
+      pauseVersions: ['0000000000000000002'],
     });
     const service = new AdminAccountsService({ find }, { snapshot });
 
@@ -25,8 +29,13 @@ describe('AdminAccountsService', () => {
           role: 'user',
           used: 95,
           bonus: 25,
-          remaining: 30,
-          effectiveQuota: 125,
+          baseLimit: 70,
+          baseVersion: '0000000000000000001',
+          pauseVersion: '0000000000000000002',
+          paused: true,
+          pausedUntil: null,
+          remaining: 0,
+          effectiveQuota: 95,
         },
       ],
       nextCursor: 'a',

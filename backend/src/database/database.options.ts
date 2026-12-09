@@ -6,6 +6,8 @@ import { CreateAdminOperations1796601600000 } from './migrations/1796601600000-c
 
 import { AddExtraRequests1796688000000 } from './migrations/1796688000000-add-extra-requests.js';
 
+import { AddQuotaPolicy1796774400000 } from './migrations/1796774400000-add-quota-policy.js';
+
 export function databaseOptions(): PostgresConnectionOptions {
   return {
     type: 'postgres',
@@ -19,6 +21,7 @@ export function databaseOptions(): PostgresConnectionOptions {
       CreateIdentity1796515200000,
       CreateAdminOperations1796601600000,
       AddExtraRequests1796688000000,
+      AddQuotaPolicy1796774400000,
     ],
     synchronize: false,
     migrationsRun: false,

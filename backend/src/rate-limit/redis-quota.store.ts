@@ -1,8 +1,14 @@
+import {
+  MAX_BASE_LIMIT,
+  policyKey,
+  WRITE_POLICY_SCRIPT,
+} from './quota-policy.script.js';
+import { isFinitePauseDeadline } from './quota-policy.js';
+import type { PolicyWrite } from './quota-policy.js';
 import type { OnModuleDestroy } from '@nestjs/common';
 import type { RedisClientType } from '@redis/client';
 import {
   ADMIT_QUOTA_SCRIPT,
-  DEFAULT_HOURLY_QUOTA,
   MAX_WINDOW_BONUS,
   bonusKey,
   SNAPSHOT_QUOTA_SCRIPT,
@@ -136,8 +142,8 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
     return this.parseDecision(
       await this.quota.evaluate(
         ADMIT_QUOTA_SCRIPT,
-        [quotaKey(accountId), bonusKey(accountId)],
-        [String(DEFAULT_HOURLY_QUOTA)],
+        [quotaKey(accountId), bonusKey(accountId), policyKey(accountId)],
+        [],
       ),
     );
   }
@@ -145,10 +151,10 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
   async snapshot(accountIds: readonly string[]) {
     const reply = await this.snapshots.evaluate(
       SNAPSHOT_QUOTA_SCRIPT,
-      accountIds.flatMap((id) => [quotaKey(id), bonusKey(id)]),
+      accountIds.flatMap((id) => [quotaKey(id), bonusKey(id), policyKey(id)]),
       [],
     );
-    if (!Array.isArray(reply) || reply.length !== accountIds.length * 2 + 2) {
+    if (!Array.isArray(reply) || reply.length !== accountIds.length * 6 + 2) {
       throw new Error('Invalid quota Redis snapshot');
     }
     const [end, sampledAt, ...counters]: unknown[] = reply;
@@ -163,8 +169,13 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
     }
     const used: number[] = [];
     const bonus: number[] = [];
-    for (let index = 0; index < counters.length; index += 2) {
-      const [count, extra] = [counters[index], counters[index + 1]];
+    const base: number[] = [];
+    const pause: number[] = [];
+    const baseVersions: string[] = [];
+    const pauseVersions: string[] = [];
+    for (let index = 0; index < counters.length; index += 6) {
+      const [count, extra, limit, bypass, baseVersion, pauseVersion] =
+        counters.slice(index, index + 6);
       if (
         typeof count !== 'number' ||
         !Number.isSafeInteger(count) ||
@@ -180,10 +191,42 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
       ) {
         throw new Error('Invalid quota Redis bonus');
       }
+      if (
+        typeof limit !== 'number' ||
+        !Number.isInteger(limit) ||
+        limit < 1 ||
+        limit > MAX_BASE_LIMIT ||
+        typeof bypass !== 'number' ||
+        !Number.isSafeInteger(bypass) ||
+        (bypass !== 0 &&
+          bypass !== 1 &&
+          (bypass <= sampledAt || bypass > 8.64e15))
+      )
+        throw new Error('Invalid quota Redis policy');
+      if (
+        typeof baseVersion !== 'string' ||
+        !/^[0-9]{19}$/.test(baseVersion) ||
+        typeof pauseVersion !== 'string' ||
+        !/^[0-9]{19}$/.test(pauseVersion)
+      )
+        throw new Error('Invalid quota Redis policy version');
+      baseVersions.push(baseVersion);
+      pauseVersions.push(pauseVersion);
+      base.push(limit);
+      pause.push(bypass);
       used.push(count);
       bonus.push(extra);
     }
-    return { windowEnd, sampledAt, used, bonus };
+    return {
+      windowEnd,
+      sampledAt,
+      used,
+      bonus,
+      base,
+      pause,
+      baseVersions,
+      pauseVersions,
+    };
   }
 
   async currentWindowEnd(): Promise<number> {
@@ -305,6 +348,90 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
     throw new Error('Invalid quota grant reply');
   }
 
+  async decisionTime(): Promise<number> {
+    const reply = await this.quota.evaluate(
+      "local t = redis.call('TIME'); return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)",
+      [],
+      [],
+    );
+    if (typeof reply !== 'number' || !Number.isSafeInteger(reply) || reply <= 0)
+      throw new Error('Invalid Redis decision time');
+    return reply;
+  }
+
+  async policyOperation(
+    intent: PolicyWrite,
+    mode: 'apply' | 'inspect' | 'restore',
+  ) {
+    const field = intent.action === 'set_base_limit' ? 'base' : 'pause';
+    const pause = intent.pause;
+    const payload =
+      intent.action === 'set_base_limit'
+        ? intent.baseLimit
+        : intent.action === 'resume_throttling'
+          ? 0
+          : pause?.mode === 'indefinite'
+            ? 1
+            : (intent.pausedUntil?.getTime() ?? NaN);
+    if (
+      !/^[0-9]{19}$/.test(intent.policyVersion) ||
+      !Number.isSafeInteger(payload) ||
+      (intent.action === 'pause_throttling' &&
+        (intent.pause.mode === 'indefinite'
+          ? intent.pausedUntil !== null
+          : !isFinitePauseDeadline(payload)))
+    )
+      throw new Error('Invalid quota policy operation');
+    const identity = JSON.stringify([
+      intent.operationId,
+      intent.actorId,
+      intent.targetId,
+      intent.action,
+      intent.policyVersion,
+      intent.expectedVersion,
+      payload,
+      pause?.mode,
+      pause?.mode === 'duration' ? pause.sampledAt : null,
+      pause?.mode === 'duration'
+        ? pause.minutes
+        : pause?.mode === 'until'
+          ? pause.until
+          : null,
+    ]);
+    let dispatched = false;
+    try {
+      const reply = await this.quota.evaluate(
+        WRITE_POLICY_SCRIPT,
+        [policyKey(intent.targetId)],
+        [
+          field,
+          intent.policyVersion,
+          String(payload),
+          'receipt:' + intent.operationId,
+          identity,
+          mode,
+          intent.expectedVersion,
+          String(pause?.mode === 'duration' ? pause.sampledAt : 0),
+        ],
+        () => {
+          dispatched = true;
+        },
+      );
+      if (
+        reply === 'applied' ||
+        reply === 'superseded' ||
+        reply === 'not_applied' ||
+        reply === 'expired' ||
+        (mode === 'inspect' && reply === null)
+      )
+        return reply;
+      throw new Error('Invalid policy operation reply');
+    } catch (error) {
+      if (mode === 'apply' && !dispatched) return 'not_applied' as const;
+      throw error;
+    }
+  }
+
   onModuleDestroy(): void {
     this.quota.close();
     this.snapshots.close();
@@ -324,14 +451,17 @@ export class RedisQuotaStore implements QuotaStore, OnModuleDestroy {
       retryAt % 3_600_000 === 0
     ) {
       if (
-        admitted === 1 &&
+        (admitted === 1 || admitted === 2) &&
         typeof remaining === 'number' &&
         Number.isInteger(remaining) &&
         remaining >= 0 &&
-        remaining < DEFAULT_HOURLY_QUOTA + MAX_WINDOW_BONUS &&
+        remaining <=
+          MAX_BASE_LIMIT + MAX_WINDOW_BONUS - (admitted === 1 ? 1 : 0) &&
         retryAfter === 0
       ) {
-        return { admitted: true, remaining };
+        return admitted === 2
+          ? { admitted: true, bypassed: true, remaining }
+          : { admitted: true, remaining };
       }
       if (
         admitted === 0 &&

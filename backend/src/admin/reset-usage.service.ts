@@ -7,6 +7,11 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { setTimeout as delay } from 'node:timers/promises';
+import {
+  pauseDeadline,
+  samePause,
+  type PolicyIntent,
+} from '../rate-limit/quota-policy.js';
 import { QUOTA_STORE } from '../rate-limit/quota-store.js';
 import type { RedisQuotaStore } from '../rate-limit/redis-quota.store.js';
 import {
@@ -14,7 +19,8 @@ import {
   type AdminIntent,
   type AdminOperation,
   type GrantIntent,
-  type GrantOutcome,
+  type OperationOutcome,
+  type WindowOperationIntent,
 } from './admin-operation.store.js';
 
 // The final receipt read can outlast the writer connection's reconnect cooldown.
@@ -35,6 +41,7 @@ export class ResetUsageService {
     private readonly redis: Pick<
       RedisQuotaStore,
       | 'currentWindowEnd'
+      | 'policyOperation'
       | 'resetUsage'
       | 'resetReceipt'
       | 'addExtraRequests'
@@ -58,11 +65,21 @@ export class ResetUsageService {
     const operation = await this.read(operationId, actorId);
     if (!operation || operation.actorId !== actorId)
       throw new NotFoundException('Admin operation not found');
+    if ('policyVersion' in operation && operation.outcome === 'pending')
+      return this.confirmReceipt(operation);
     return operation;
   }
 
+  changePolicy(intent: PolicyIntent): Promise<AdminOperation> {
+    return this.execute(intent);
+  }
+
+  closePolicy(intent: PolicyIntent): Promise<AdminOperation> {
+    return this.execute(intent, true);
+  }
+
   reset(
-    intent: Extract<AdminIntent, { action?: 'reset_usage' }>,
+    intent: Extract<WindowOperationIntent, { action?: 'reset_usage' }>,
   ): Promise<AdminOperation> {
     return this.execute(intent);
   }
@@ -71,19 +88,31 @@ export class ResetUsageService {
     return this.execute({ ...intent, action: 'add_extra_requests' });
   }
 
-  private async execute(intent: AdminIntent): Promise<AdminOperation> {
+  private async execute(
+    intent: AdminIntent,
+    close = false,
+  ): Promise<AdminOperation> {
     const existing = await this.read(intent.operationId);
     if (existing) return this.reconcile(existing, intent);
 
+    let reservation: Parameters<AdminOperationStore['insert']>[0];
     let currentWindowEnd: number | undefined;
     try {
       if (!(await this.audit.targetExists(intent.targetId))) {
         throw new NotFoundException('Target account not found');
       }
       // Preserve reset's preflight. A grant reserves before any Redis command.
-      if (intent.action !== 'add_extra_requests') {
+      if ('windowEnd' in intent && intent.action !== 'add_extra_requests') {
         currentWindowEnd = await this.redis.currentWindowEnd();
       }
+      reservation =
+        'windowEnd' in intent
+          ? intent
+          : {
+              ...intent,
+              pausedUntil: pauseDeadline(intent),
+              ...(close ? { close: true as const } : {}),
+            };
     } catch (error) {
       if (error instanceof NotFoundException) throw error;
       this.unavailable(intent.operationId, 'prepare');
@@ -91,6 +120,7 @@ export class ResetUsageService {
 
     if (
       currentWindowEnd !== undefined &&
+      'windowEnd' in intent &&
       Date.parse(intent.windowEnd) !== currentWindowEnd
     ) {
       // Another POST may have reserved this ID while Redis crossed the boundary.
@@ -103,7 +133,7 @@ export class ResetUsageService {
 
     let operation: AdminOperation | null;
     try {
-      operation = await this.audit.insert(intent);
+      operation = await this.audit.insert(reservation);
     } catch {
       this.unavailable(intent.operationId, 'prepare');
     }
@@ -114,19 +144,27 @@ export class ResetUsageService {
       return this.reconcile(reserved, intent);
     }
 
+    if (close) return operation;
+
     // Only the confirmed INSERT winner can dispatch. An ambiguous INSERT or a
     // crash before dispatch leaves a pending row without mutation authority.
-    let outcome: GrantOutcome;
+    let outcome: OperationOutcome;
     try {
-      const end = operation.windowEnd.getTime();
-      outcome =
-        operation.action === 'add_extra_requests'
-          ? await this.redis.addExtraRequests(operation, end)
-          : await this.redis.resetUsage(
-              operation.targetId,
-              operation.operationId,
-              end,
-            );
+      if ('policyVersion' in operation) {
+        const result = await this.redis.policyOperation(operation, 'apply');
+        if (result === null) throw new Error('Missing policy outcome');
+        outcome = result;
+      } else {
+        const end = operation.windowEnd.getTime();
+        outcome =
+          operation.action === 'add_extra_requests'
+            ? await this.redis.addExtraRequests(operation, end)
+            : await this.redis.resetUsage(
+                operation.targetId,
+                operation.operationId,
+                end,
+              );
+      }
     } catch {
       return this.reconcile(operation, intent);
     }
@@ -151,30 +189,45 @@ export class ResetUsageService {
     if (
       operation.operationId !== intent.operationId ||
       operation.action !== (intent.action ?? 'reset_usage') ||
-      (operation.amount ?? undefined) !== intent.amount ||
       operation.actorId !== intent.actorId ||
       operation.targetId !== intent.targetId ||
-      operation.windowEnd.toISOString() !== intent.windowEnd
+      ('windowEnd' in operation
+        ? !('windowEnd' in intent) ||
+          operation.windowEnd.toISOString() !== intent.windowEnd ||
+          (operation.amount ?? undefined) !== intent.amount
+        : 'windowEnd' in intent ||
+          operation.expectedVersion !== intent.expectedVersion ||
+          operation.baseLimit !== intent.baseLimit ||
+          !samePause(operation.pause, intent.pause))
     ) {
       throw new ConflictException(
         'Operation ID is already bound to another intent',
       );
     }
     if (operation.outcome !== 'pending') return operation;
+    return this.confirmReceipt(operation);
+  }
 
+  private async confirmReceipt(
+    operation: AdminOperation,
+  ): Promise<AdminOperation> {
     for (const wait of receiptDelays) {
       if (wait) await delay(wait);
-      let outcome: GrantOutcome | null;
+      let outcome: OperationOutcome | null;
       try {
-        const end = operation.windowEnd.getTime();
-        outcome =
-          operation.action === 'add_extra_requests'
-            ? await this.redis.extraRequestsReceipt(operation, end)
-            : await this.redis.resetReceipt(
-                operation.targetId,
-                operation.operationId,
-                end,
-              );
+        if ('policyVersion' in operation) {
+          outcome = await this.redis.policyOperation(operation, 'inspect');
+        } else {
+          const end = operation.windowEnd.getTime();
+          outcome =
+            operation.action === 'add_extra_requests'
+              ? await this.redis.extraRequestsReceipt(operation, end)
+              : await this.redis.resetReceipt(
+                  operation.targetId,
+                  operation.operationId,
+                  end,
+                );
+        }
       } catch {
         continue;
       }
@@ -186,7 +239,7 @@ export class ResetUsageService {
 
   private async record(
     operation: AdminOperation,
-    outcome: GrantOutcome,
+    outcome: OperationOutcome,
   ): Promise<AdminOperation> {
     for (const wait of recordDelays) {
       if (wait) await delay(wait);

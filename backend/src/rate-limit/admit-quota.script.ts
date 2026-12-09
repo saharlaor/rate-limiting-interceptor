@@ -1,4 +1,5 @@
-export const DEFAULT_HOURLY_QUOTA = 100;
+import { READ_QUOTA_POLICY_LUA } from './quota-policy.script.js';
+
 export const MAX_WINDOW_BONUS = 1_000_000;
 
 export function quotaKey(accountId: string): string {
@@ -51,12 +52,18 @@ end
 export const SNAPSHOT_QUOTA_SCRIPT = `
 ${QUOTA_WINDOW_LUA}
 local snapshot = {windowEnd, now}
-for index = 1, #KEYS, 2 do
+for index = 1, #KEYS, 3 do
   local key, bonusKey = KEYS[index], KEYS[index + 1]
   ${READ_QUOTA_USAGE_LUA}
   ${READ_QUOTA_BONUS_LUA}
+  local policyKey = KEYS[index + 2]
+  ${READ_QUOTA_POLICY_LUA}
   snapshot[#snapshot + 1] = used
   snapshot[#snapshot + 1] = bonus
+  snapshot[#snapshot + 1] = base
+  snapshot[#snapshot + 1] = pause
+  snapshot[#snapshot + 1] = baseVersion
+  snapshot[#snapshot + 1] = pauseVersion
 end
 return snapshot
 `;
@@ -67,7 +74,12 @@ local key = KEYS[1]
 ${READ_QUOTA_USAGE_LUA}
 local bonusKey = KEYS[2]
 ${READ_QUOTA_BONUS_LUA}
-local limit = tonumber(ARGV[1]) + bonus
+local policyKey = KEYS[3]
+${READ_QUOTA_POLICY_LUA}
+local limit = base + bonus
+if pause ~= 0 then
+  return {2, math.max(0, limit - used), windowEnd, 0}
+end
 
 if used >= limit then
   return {0, 0, windowEnd, math.ceil((windowEnd - now) / 1000)}
