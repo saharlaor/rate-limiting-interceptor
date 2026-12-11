@@ -5,7 +5,7 @@ import {
   Group,
   Modal,
   Paper,
-  SimpleGrid,
+  Table,
   NativeSelect,
   Stack,
   Text,
@@ -50,6 +50,9 @@ import {
   DashboardPagination,
   dashboardReads,
 } from './AdminDashboardWidgets';
+
+import { useQuotaLive } from './useQuotaLive';
+import styles from './AdminDashboardWidgets.module.scss';
 
 const resetMessages = {
   cap_exceeded: 'The window bonus cap was reached',
@@ -214,6 +217,15 @@ interface DashboardProps {
 
 const rolloverDelays = [250, 500, 1000];
 
+function readScope(actorId: string, generation: number) {
+  return {
+    queryKey: ['admin', actorId],
+    predicate: ({ queryKey }: { queryKey: readonly unknown[] }) =>
+      (queryKey[2] === 'accounts' || queryKey[2] === 'dashboard') &&
+      queryKey[3] === generation,
+  };
+}
+
 export function AdminQuota(props: DashboardProps) {
   // The auth shell mounts a separate dashboard for each signed-in admin session.
   const [client] = useState(() => new QueryClient());
@@ -239,6 +251,7 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
     expectedVersion?: string;
     sampledAt?: number;
   } | null>(null);
+  const [confirmationFeedback, setConfirmationFeedback] = useState('');
   const [amountInput, setAmountInput] = useState('');
   const amount = /^[1-9][0-9]*$/.test(amountInput) ? Number(amountInput) : NaN;
   const [pauseMode, setPauseMode] = useState('15');
@@ -263,7 +276,10 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
   const [feedback, setFeedback] = useState(
     intent ? messagesFor(intent).unknown : '',
   );
-  const pendingRequest = useRef<AbortController | null>(null);
+  const pendingRequest = useRef<{
+    controller: AbortController;
+    intent: AdminIntent;
+  } | null>(null);
   const [operationBusy, setOperationBusy] = useState(false);
   const active = useRef(false);
   const authBlocked = useRef(false);
@@ -296,32 +312,49 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
     active.current = true;
     return () => {
       active.current = false;
-      pendingRequest.current?.abort();
+      pendingRequest.current?.controller.abort();
     };
+  }, []);
+
+  const abandonOperation = useCallback(() => {
+    const request = pendingRequest.current;
+    if (!request) return;
+    pendingRequest.current = null;
+    request.controller.abort();
+    setOperationBusy(false);
+    setFeedback(
+      messagesFor(request.intent).unknown +
+        ' for ' +
+        request.intent.email +
+        '.',
+    );
   }, []);
 
   function blockSession(error: AdminSessionError) {
     if (!active.current || authBlocked.current) return;
     authBlocked.current = true;
-    pendingRequest.current?.abort();
+    pendingRequest.current?.controller.abort();
     setSessionError(error);
-    void client.cancelQueries({ queryKey: adminQueries });
+    void client.cancelQueries(
+      readScope(actorId, currentConnection.current.generation),
+    );
   }
 
   useLayoutEffect(() => {
     function offline() {
-      if (!currentConnection.current.online) return;
+      const previous = currentConnection.current;
+      if (!previous.online) return;
       const next = {
         online: false,
-        generation: currentConnection.current.generation + 1,
+        generation: previous.generation + 1,
       };
       currentConnection.current = next;
       setConnection(next);
       setConfirmation(null);
       setDetailId(undefined);
       setRolloverAttempt(0);
-      pendingRequest.current?.abort();
-      void client.cancelQueries({ queryKey: ['admin', actorId] });
+      abandonOperation();
+      void client.cancelQueries(readScope(actorId, previous.generation));
     }
     function online() {
       if (currentConnection.current.online) return;
@@ -335,7 +368,7 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
       window.removeEventListener('offline', offline);
       window.removeEventListener('online', online);
     };
-  }, [actorId, client]);
+  }, [abandonOperation, actorId, client]);
 
   const canReadDashboard = useCallback(
     () =>
@@ -346,14 +379,16 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
     [connection],
   );
 
+  const snapshotKey = [...accountPages, connection.generation, cursor, filters];
   const snapshot = useQuery({
-    queryKey: [...accountPages, connection.generation, cursor, filters],
+    queryKey: snapshotKey,
     queryFn: async ({ signal }) => {
       try {
         const quota = await getAccounts(actorId, cursor, signal, filters);
         if (
           !signal.aborted &&
           active.current &&
+          !authBlocked.current &&
           currentConnection.current === connection
         ) {
           setVerifiedGeneration(connection.generation);
@@ -381,13 +416,32 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
     refetchOnReconnect: false,
     networkMode: 'always',
   });
-  const { isFetching: loading, refetch } = snapshot;
+  const { isFetching, refetch } = snapshot;
   const candidate = snapshot.data;
+  const loading = isFetching && (!verified || !candidate);
   const stale =
     candidate !== undefined &&
     (candidate.windowEnd <= expiredThrough ||
       candidate.remainingMs(candidate.nextBoundary) <= 0);
   const page = !verified || stale || snapshot.isError ? undefined : candidate;
+  const live = useQuotaLive(
+    actorId,
+    connection.generation,
+    detailId,
+    connection.online && !sessionError,
+    canReadDashboard,
+    verified,
+    () => blockSession(new AdminSessionError()),
+    () => {
+      if (!canReadDashboard()) return;
+      const next = { ...connection, generation: connection.generation + 1 };
+      currentConnection.current = next;
+      setConnection(next);
+      setRolloverAttempt(0);
+      abandonOperation();
+      void client.cancelQueries(readScope(actorId, connection.generation));
+    },
+  );
   const confirmedWindow = confirmation?.windowEnd;
   const windowEnded =
     confirmedWindow !== undefined &&
@@ -410,15 +464,12 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
   });
 
   function refresh() {
-    if (
-      authBlocked.current ||
-      !active.current ||
-      !currentConnection.current.online
-    )
-      return;
+    if (!canReadDashboard()) return;
     setRolloverAttempt(0);
     void refetch();
-    void client.invalidateQueries({ queryKey: dashboardReads(actorId) });
+    void client.invalidateQueries({
+      queryKey: [...dashboardReads(actorId), connection.generation],
+    });
   }
 
   useEffect(() => {
@@ -449,7 +500,7 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
 
   useEffect(() => {
     if (!connection.online || !candidate || !stale || sessionError) return;
-    if (loading || rolloverAttempt >= rolloverDelays.length) return;
+    if (isFetching || rolloverAttempt >= rolloverDelays.length) return;
     const timer = setTimeout(() => {
       if (
         authBlocked.current ||
@@ -464,7 +515,7 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
   }, [
     candidate,
     connection.online,
-    loading,
+    isFetching,
     refetch,
     rolloverAttempt,
     sessionError,
@@ -488,8 +539,13 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
       setSavedOperation(current);
       return;
     }
-    const request = new AbortController();
+    const controller = new AbortController();
     const operation = record.intent;
+    const request = { controller, intent: operation };
+    const isCurrentRequest = () =>
+      pendingRequest.current === request &&
+      !controller.signal.aborted &&
+      canReadDashboard();
     const messages = messagesFor(operation);
     pendingRequest.current = request;
     setOperationBusy(true);
@@ -498,10 +554,10 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
         mode === 'submit'
           ? await adminOperation.mutateAsync({
               intent: operation,
-              signal: request.signal,
+              signal: controller.signal,
             })
-          : await resolveOperation(actorId, operation, mode, request.signal);
-      if (!active.current || request.signal.aborted) return;
+          : await resolveOperation(actorId, operation, mode, controller.signal);
+      if (!isCurrentRequest()) return;
       const saved = restoreIntent(storageKey);
       if (saved?.raw !== record.raw) {
         setSavedOperation(saved);
@@ -524,15 +580,17 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
       }
 
       // A read already in flight may have captured the quota before the operation.
-      await client.cancelQueries({ queryKey: adminQueries });
-      if (active.current && !request.signal.aborted) refresh();
+      await client.cancelQueries(readScope(actorId, connection.generation));
+      if (isCurrentRequest()) refresh();
     } catch (error) {
-      if (!active.current || request.signal.aborted) return;
+      if (!isCurrentRequest()) return;
       if (error instanceof AdminSessionError) blockSession(error);
       else setFeedback(messages.unknown + ' for ' + operation.email + '.');
     } finally {
-      pendingRequest.current = null;
-      if (active.current) setOperationBusy(false);
+      if (pendingRequest.current === request) {
+        pendingRequest.current = null;
+        if (active.current) setOperationBusy(false);
+      }
     }
   }
 
@@ -541,7 +599,6 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
       !confirmation ||
       currentConnection.current !== connection ||
       !page ||
-      loading ||
       windowEnded ||
       savedOperation !== null ||
       hasOtherRecovery(storageKey) ||
@@ -550,19 +607,39 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
       authBlocked.current
     )
       return;
-    setConfirmation(null);
+    const latest = client.getQueryState(snapshotKey);
     if (
-      confirmation.windowEnd &&
-      (!page ||
-        page.windowEnd !== confirmation.windowEnd ||
-        page.remainingMs() <= 0)
+      latest?.status !== 'success' ||
+      latest.fetchStatus !== 'idle' ||
+      latest.data !== page
     ) {
-      setFeedback(
-        'The selected quota window ended. Review the new quota before confirming this change.',
+      setConfirmationFeedback(
+        'Quota is refreshing. Confirm again when the refresh completes.',
       );
-      refresh();
       return;
     }
+    const account = page.accounts.find(
+      ({ id }) => id === confirmation.targetId,
+    );
+    const version =
+      confirmation.action === 'set_base_limit'
+        ? account?.baseVersion
+        : account?.pauseVersion;
+    if (
+      page.remainingMs(page.nextBoundary) <= 0 ||
+      account?.email !== confirmation.email ||
+      (confirmation.action === 'pause_throttling' && account.paused) ||
+      (confirmation.action === 'resume_throttling' && !account.paused) ||
+      (confirmation.windowEnd
+        ? page.windowEnd !== confirmation.windowEnd
+        : version !== confirmation.expectedVersion)
+    ) {
+      setConfirmationFeedback(
+        'The quota snapshot changed. Close this confirmation and review the current quota.',
+      );
+      return;
+    }
+    setConfirmation(null);
     const current = restoreIntent(storageKey);
     if (current !== null) {
       setSavedOperation(current);
@@ -639,11 +716,7 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
 
   const otherRecovery = hasOtherRecovery(storageKey);
   const changesDisabled =
-    savedOperation !== null ||
-    otherRecovery ||
-    !page ||
-    loading ||
-    operationBusy;
+    savedOperation !== null || otherRecovery || !page || operationBusy;
   return (
     <Stack>
       <Group justify="space-between">
@@ -653,13 +726,14 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
         <Button
           variant="default"
           onClick={refresh}
-          disabled={loading || !connection.online}
+          disabled={isFetching || !connection.online}
         >
           Refresh quotas
         </Button>
       </Group>
       {verified && (
         <>
+          <Text component="output">{live.status}</Text>
           <Group align="end">
             <form
               onSubmit={(event) => {
@@ -726,6 +800,7 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
               key={detailId}
               {...widgetScope}
               accountId={detailId}
+              live={live}
               onClose={() => setDetailId(undefined)}
             />
           )}
@@ -824,7 +899,6 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
       )}
       {page && (
         <>
-          <Text>Quota window ends {utc(page.windowEnd)}</Text>
           {page.accounts.length === 0 && (
             <Text>
               {page.nextCursor
@@ -832,152 +906,170 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
                 : 'No accounts on this page.'}
             </Text>
           )}
-          <SimpleGrid cols={{ base: 1, sm: 2 }}>
-            {page.accounts.map((account) => {
-              const percentage = (account.used * 100) / account.effectiveQuota;
-              const status = account.status;
-              return (
-                <Paper
-                  component="article"
-                  aria-label={account.email}
-                  key={account.id}
-                  withBorder
-                  p="md"
-                >
-                  <Stack
-                    gap="xs"
-                    align="flex-start"
-                    style={{ overflowWrap: 'anywhere' }}
-                  >
-                    <Title order={3} size="h5">
-                      {account.email}
-                    </Title>
-                    <Text size="sm">
-                      {account.role} · {account.id}
-                    </Text>
-                    <Group gap="xs">
-                      <Badge
-                        color={
-                          status === 'Paused'
-                            ? 'blue'
-                            : status === 'Exceeded'
-                              ? 'red'
-                              : status === 'Warning'
-                                ? 'yellow'
-                                : 'green'
-                        }
-                        variant="outline"
-                        style={{ color: 'var(--mantine-color-text)' }}
-                      >
-                        {status}
-                      </Badge>
-                      <Text>
-                        {account.remaining} / {account.effectiveQuota} remaining
-                      </Text>
-                      <Text>{Number(percentage.toFixed(2))}% used</Text>
-                    </Group>
-                    <Group gap="xs">
-                      <Text size="sm">Base limit {account.baseLimit}</Text>
-                      <Text size="sm">{account.bonus} extra requests</Text>
-                    </Group>
-                    {account.paused && (
-                      <Text size="sm">
-                        {account.pausedUntil
-                          ? 'Paused until ' + utc(account.pausedUntil, true)
-                          : 'Paused until resumed'}
-                      </Text>
-                    )}
-                    <Text size="sm">
-                      Last quota-covered request{' '}
-                      {account.lastRequestAt
-                        ? activityTime(account.lastRequestAt)
-                        : '— none recorded in the past 7 days'}
-                    </Text>
-                    <Group gap="xs">
-                      <Button
-                        variant="default"
-                        aria-label={'View activity for ' + account.email}
-                        onClick={() => setDetailId(account.id)}
-                      >
-                        View activity
-                      </Button>
-                      <Button
-                        variant="default"
-                        disabled={changesDisabled}
-                        aria-label={'Reset usage for ' + account.email}
-                        onClick={() =>
-                          setConfirmation({
-                            action: 'reset_usage',
-                            targetId: account.id,
-                            email: account.email,
-                            windowEnd: page.windowEnd,
-                          })
-                        }
-                      >
-                        Reset usage
-                      </Button>
-                      <Button
-                        variant="default"
-                        disabled={changesDisabled}
-                        aria-label={'Add extra requests for ' + account.email}
-                        onClick={() => {
-                          setAmountInput('');
-                          setConfirmation({
-                            action: 'add_extra_requests',
-                            targetId: account.id,
-                            email: account.email,
-                            windowEnd: page.windowEnd,
-                          });
-                        }}
-                      >
-                        Add extra requests
-                      </Button>
-                      {(
-                        [
-                          'set_base_limit',
-                          account.paused
-                            ? 'resume_throttling'
-                            : 'pause_throttling',
-                        ] as const
-                      ).map((action) => (
-                        <Button
-                          key={
-                            action === 'set_base_limit' ? 'base' : 'throttling'
+          <Table.ScrollContainer minWidth={760} type="native" tabIndex={0}>
+            <Table striped>
+              <Table.Caption>Account quotas</Table.Caption>
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th scope="col">Account</Table.Th>
+                  <Table.Th scope="col">Quota</Table.Th>
+                  <Table.Th scope="col">Expiry (UTC)</Table.Th>
+                  <Table.Th scope="col">Status</Table.Th>
+                  <Table.Th scope="col">Last request</Table.Th>
+                  <Table.Th scope="col">Actions</Table.Th>
+                </Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {page.accounts.map((account) => {
+                  const percentage =
+                    (account.used * 100) / account.effectiveQuota;
+                  const status = account.status;
+                  return (
+                    <Table.Tr aria-label={account.email} key={account.id}>
+                      <Table.Th scope="row" className={styles.breakIds}>
+                        {account.email}
+                        <Text size="sm">
+                          {account.role} · {account.id}
+                        </Text>
+                      </Table.Th>
+                      <Table.Td>
+                        <Text>
+                          {account.remaining} / {account.effectiveQuota}{' '}
+                          remaining
+                        </Text>
+                        <Text>{Number(percentage.toFixed(2))}% used</Text>
+                        <Text size="sm">Base limit {account.baseLimit}</Text>
+                        <Text size="sm">{account.bonus} extra requests</Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="sm">{utc(page.windowEnd)}</Text>
+                        {account.paused && (
+                          <Text size="sm">
+                            {account.pausedUntil
+                              ? 'Paused until ' + utc(account.pausedUntil, true)
+                              : 'Paused until resumed'}
+                          </Text>
+                        )}
+                      </Table.Td>
+                      <Table.Td>
+                        <Badge
+                          color={
+                            status === 'Paused'
+                              ? 'blue'
+                              : status === 'Exceeded'
+                                ? 'red'
+                                : status === 'Warning'
+                                  ? 'yellow'
+                                  : 'green'
                           }
-                          variant="default"
-                          disabled={changesDisabled}
-                          aria-label={
-                            actionLabels[action] + ' for ' + account.email
-                          }
-                          onClick={() => {
-                            setAmountInput(
-                              action === 'set_base_limit'
-                                ? String(account.baseLimit)
-                                : '',
-                            );
-                            setPauseMode('15');
-                            setUntilInput('');
-                            setConfirmation({
-                              action,
-                              targetId: account.id,
-                              email: account.email,
-                              expectedVersion:
-                                action === 'set_base_limit'
-                                  ? account.baseVersion
-                                  : account.pauseVersion,
-                              sampledAt: page.sampledAt,
-                            });
-                          }}
+                          variant="outline"
+                          className={styles.statusBadge}
                         >
-                          {actionLabels[action]}
-                        </Button>
-                      ))}
-                    </Group>
-                  </Stack>
-                </Paper>
-              );
-            })}
-          </SimpleGrid>
+                          {status}
+                        </Badge>
+                      </Table.Td>
+                      <Table.Td>
+                        <Text size="sm">
+                          {account.lastRequestAt
+                            ? activityTime(account.lastRequestAt)
+                            : 'None recorded in the past 7 days'}
+                        </Text>
+                      </Table.Td>
+                      <Table.Td>
+                        <Group gap="xs" className={styles.accountActions}>
+                          <Button
+                            variant="default"
+                            aria-label={'View activity for ' + account.email}
+                            onClick={() => setDetailId(account.id)}
+                          >
+                            View activity
+                          </Button>
+                          <Button
+                            variant="default"
+                            disabled={changesDisabled}
+                            aria-label={'Reset usage for ' + account.email}
+                            onClick={() => {
+                              setConfirmationFeedback('');
+                              setConfirmation({
+                                action: 'reset_usage',
+                                targetId: account.id,
+                                email: account.email,
+                                windowEnd: page.windowEnd,
+                              });
+                            }}
+                          >
+                            Reset usage
+                          </Button>
+                          <Button
+                            variant="default"
+                            disabled={changesDisabled}
+                            aria-label={
+                              'Add extra requests for ' + account.email
+                            }
+                            onClick={() => {
+                              setConfirmationFeedback('');
+                              setAmountInput('');
+                              setConfirmation({
+                                action: 'add_extra_requests',
+                                targetId: account.id,
+                                email: account.email,
+                                windowEnd: page.windowEnd,
+                              });
+                            }}
+                          >
+                            Add extra requests
+                          </Button>
+                          {(
+                            [
+                              'set_base_limit',
+                              account.paused
+                                ? 'resume_throttling'
+                                : 'pause_throttling',
+                            ] as const
+                          ).map((action) => (
+                            <Button
+                              key={
+                                action === 'set_base_limit'
+                                  ? 'base'
+                                  : 'throttling'
+                              }
+                              variant="default"
+                              disabled={changesDisabled}
+                              aria-label={
+                                actionLabels[action] + ' for ' + account.email
+                              }
+                              onClick={() => {
+                                setConfirmationFeedback('');
+                                setAmountInput(
+                                  action === 'set_base_limit'
+                                    ? String(account.baseLimit)
+                                    : '',
+                                );
+                                setPauseMode('15');
+                                setUntilInput('');
+                                setConfirmation({
+                                  action,
+                                  targetId: account.id,
+                                  email: account.email,
+                                  expectedVersion:
+                                    action === 'set_base_limit'
+                                      ? account.baseVersion
+                                      : account.pauseVersion,
+                                  sampledAt: page.sampledAt,
+                                });
+                              }}
+                            >
+                              {actionLabels[action]}
+                            </Button>
+                          ))}
+                        </Group>
+                      </Table.Td>
+                    </Table.Tr>
+                  );
+                })}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
         </>
       )}
       <Modal
@@ -1090,6 +1182,9 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
                 existing limit and charged usage?
               </Text>
             )}
+            {confirmationFeedback && (
+              <Text component="output">{confirmationFeedback}</Text>
+            )}
             <Group>
               <Button
                 variant="default"
@@ -1103,8 +1198,8 @@ function QuotaDashboard({ actorId, onRefreshSession }: DashboardProps) {
                   confirmation.action === 'reset_usage' ? 'red.9' : undefined
                 }
                 disabled={invalidChange}
-                aria-disabled={invalidChange || changesDisabled}
-                data-disabled={changesDisabled || undefined}
+                aria-disabled={invalidChange || !page || operationBusy}
+                data-disabled={!page || operationBusy || undefined}
                 onClick={confirmOperation}
               >
                 {confirmation.action === 'reset_usage'

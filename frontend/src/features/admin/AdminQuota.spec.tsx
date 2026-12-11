@@ -13,6 +13,11 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 
+const sockets = vi.hoisted(() => ({
+  create: vi.fn(),
+}));
+vi.mock('./quota-live-socket', () => ({ openQuotaSocket: sockets.create }));
+
 const admin = {
   id: '00000000-0000-4000-8000-000000000001',
   email: 'admin@example.test',
@@ -67,6 +72,14 @@ function page(
 }
 
 beforeEach(() => {
+  sockets.create.mockReset().mockImplementation(() => ({
+    on: vi.fn(),
+    once: vi.fn(),
+    removeAllListeners: vi.fn(),
+    connect: vi.fn(),
+    disconnect: vi.fn(),
+    io: { on: vi.fn(), off: vi.fn() },
+  }));
   sessionStorage.clear();
   fetchMock.mockReset().mockRejectedValue(new Error('Unexpected request'));
   vi.stubGlobal('fetch', fetchMock);
@@ -99,7 +112,7 @@ it('shows quota and confirms the target before resetting, then refreshes', async
   expect(await screen.findByText('5 / 100 remaining')).toBeTruthy();
   expect(screen.getByText('95% used')).toBeTruthy();
   expect(
-    within(screen.getByRole('article', { name: account.email })).getByText(
+    within(screen.getByRole('row', { name: account.email })).getByText(
       'Warning',
     ),
   ).toBeTruthy();
@@ -1076,4 +1089,190 @@ it('keeps pagination focus through loading, a sparse page and an error, and clea
   expect(screen.getByText('80 / 100 remaining')).toBeTruthy();
   expect(fetchMock.mock.lastCall?.[0]).toBe('/api/admin/accounts?status=OK');
   expect(document.activeElement).toBe(status);
+});
+
+it('refreshes the account table on connect and shows only the selected live stream', async () => {
+  let used = 95;
+  let deferred: Promise<Response> | undefined;
+  fetchMock.mockImplementation(async (input) => {
+    const path = String(input);
+    if (path === '/api/auth/me') return Response.json(admin);
+    if (path === '/api/admin/accounts') return deferred ?? page(used);
+    return new Response(null, { status: 503 });
+  });
+  render(<App />);
+  await screen.findByText('5 / 100 remaining');
+  expect(screen.getByRole('table', { name: 'Account quotas' })).toBeTruthy();
+  function event(name: string, payload?: unknown) {
+    const socket = sockets.create.mock.results.at(-1)!.value;
+    const listener = socket.on.mock.calls.find(
+      ([key]: [string]) => key === name,
+    )[1];
+    act(() => listener(payload));
+  }
+  await waitFor(() =>
+    expect(sockets.create).toHaveBeenCalledWith(admin.id, undefined),
+  );
+  used = 96;
+  event('connect');
+  await screen.findByText('4 / 100 remaining');
+  fireEvent.click(
+    screen.getByRole('button', { name: 'View activity for ' + account.email }),
+  );
+  await waitFor(() =>
+    expect(sockets.create).toHaveBeenLastCalledWith(admin.id, account.id),
+  );
+  const previous = sockets.create.mock.results[0].value;
+  const oldDisconnect = previous.on.mock.calls.find(
+    ([key]: [string]) => key === 'disconnect',
+  )[1];
+  act(() => oldDisconnect('io client disconnect'));
+  expect(screen.getByRole('table', { name: 'Account quotas' })).toBeTruthy();
+  event('connect');
+  event('rate:update', { outcome: 'admitted', occurredAt: windowEnd });
+  expect(await screen.findByText(/Admitted/)).toBeTruthy();
+  let finishStale!: (response: Response) => void;
+  deferred = new Promise((resolve) => (finishStale = resolve));
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh quotas' }));
+  const staleSignal = fetchMock.mock.lastCall?.[1]?.signal;
+  let finishFresh!: (response: Response) => void;
+  deferred = new Promise((resolve) => (finishFresh = resolve));
+  event('disconnect', 'transport close');
+  expect(staleSignal?.aborted).toBe(true);
+  expect(screen.queryByRole('table', { name: 'Account quotas' })).toBeNull();
+  expect(screen.queryByText(/Admitted/)).toBeNull();
+  await act(async () => finishStale(page(99)));
+  expect(screen.queryByText('1 / 100 remaining')).toBeNull();
+  // REST restores the dashboard while the transport is still down.
+  await act(async () => finishFresh(page(97)));
+  await screen.findByText('3 / 100 remaining');
+  expect(screen.getByText(/gap in live events/i)).toBeTruthy();
+  expect(screen.queryAllByText('Live')).toHaveLength(0);
+  expect(sockets.create).toHaveBeenCalledTimes(2);
+  // A second gap followed by an early reconnect also waits for REST.
+  event('connect');
+  let finishReconnect!: (response: Response) => void;
+  deferred = new Promise((resolve) => (finishReconnect = resolve));
+  event('disconnect', 'transport close');
+  event('connect');
+  expect(screen.queryAllByText('Live')).toHaveLength(0);
+  await act(async () => finishReconnect(page(98)));
+  await screen.findByText('2 / 100 remaining');
+  event('disconnect', 'io server disconnect');
+  expect(screen.getByText(/admin session changed/i)).toBeTruthy();
+  expect(screen.queryByRole('table', { name: 'Account quotas' })).toBeNull();
+  expect(screen.queryByText(/Admitted/)).toBeNull();
+});
+
+it('preserves a pending reset across a live drop until explicit recovery', async () => {
+  let finishReset!: (response: Response) => void;
+  const reset = new Promise<Response>((resolve) => (finishReset = resolve));
+  let finishStatus!: (response: Response) => void;
+  const status = new Promise<Response>((resolve) => (finishStatus = resolve));
+  let used = 95;
+  fetchMock.mockImplementation(async (input, init) => {
+    const path = String(input);
+    if (path === '/api/auth/me') return Response.json(admin);
+    expect(new Headers(init?.headers).get('X-Expected-Admin-Id')).toBe(
+      admin.id,
+    );
+    if (path === '/api/admin/accounts') return page(used);
+    if (init?.method === 'POST') return reset;
+    if (path.startsWith('/api/admin/operations/')) return status;
+    throw new Error('Unexpected request');
+  });
+  const storageKey = 'quota-reset:' + admin.id;
+  render(<App />);
+  await screen.findByText('5 / 100 remaining');
+  await waitFor(() => expect(sockets.create).toHaveBeenCalled());
+  const socket = sockets.create.mock.results[0].value;
+  function event(name: string, payload?: string) {
+    const listener = socket.on.mock.calls.find(
+      ([key]: [string]) => key === name,
+    )[1];
+    act(() => listener(payload));
+  }
+  event('connect');
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Reset usage for ' + account.email }),
+  );
+  fireEvent.click(await screen.findByRole('button', { name: 'Confirm reset' }));
+  const submissions = () =>
+    fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST');
+  await waitFor(() => expect(submissions()).toHaveLength(1));
+  const raw = sessionStorage.getItem(storageKey);
+  expect(raw).toBeTruthy();
+  const response = () =>
+    Response.json({
+      ...JSON.parse(raw!),
+      actorId: admin.id,
+      outcome: 'applied',
+    });
+
+  used = 97;
+  event('disconnect', 'transport close');
+  expect(screen.queryByRole('button', { name: 'Check status' })).toBeNull();
+  await screen.findByText('3 / 100 remaining');
+  const check = screen.getByRole<HTMLButtonElement>('button', {
+    name: 'Check status',
+  });
+  expect(check.disabled).toBe(false);
+  expect(sessionStorage.getItem(storageKey)).toBe(raw);
+  expect(submissions()).toHaveLength(1);
+
+  fireEvent.click(check);
+  const statusPath = '/api/admin/operations/' + JSON.parse(raw!).operationId;
+  expect(
+    fetchMock.mock.calls.filter(([path]) => path === statusPath),
+  ).toHaveLength(1);
+  await act(async () => finishReset(response()));
+  expect(check.disabled).toBe(true);
+  expect(sessionStorage.getItem(storageKey)).toBe(raw);
+  expect(screen.queryByText(/Usage reset applied/)).toBeNull();
+  expect(submissions()).toHaveLength(1);
+
+  await act(async () => finishStatus(response()));
+  await screen.findByText(/Usage reset applied/);
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
+  expect(submissions()).toHaveLength(1);
+});
+
+it('keeps row actions keyboard reachable and checks a changed policy before submitting', async () => {
+  let finish!: (response: Response) => void;
+  const refreshing = new Promise<Response>((resolve) => (finish = resolve));
+  let reads = 0;
+  fetchMock.mockImplementation(async (input) => {
+    if (String(input) === '/api/auth/me') return Response.json(admin);
+    if (String(input) === '/api/admin/accounts')
+      return ++reads === 1 ? page(95) : refreshing;
+    throw new Error('Unexpected request');
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  const extra = await screen.findByRole('button', {
+    name: 'Add extra requests for ' + account.email,
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh quotas' }));
+  extra.focus();
+  await user.tab();
+  const adjust = screen.getByRole('button', {
+    name: 'Adjust limit for ' + account.email,
+  });
+  expect(document.activeElement).toBe(adjust);
+  await user.keyboard('{Enter}');
+  const confirm = await screen.findByRole('button', {
+    name: 'Confirm adjust limit',
+  });
+  confirm.focus();
+  await user.keyboard('{Enter}');
+  expect(screen.getByText(/quota is refreshing/i)).toBeTruthy();
+  expect(document.activeElement).toBe(confirm);
+  const updated = await page(95).json();
+  updated.accounts[0].baseVersion = '0000000000000000001';
+  await act(async () => finish(Response.json(updated)));
+  await user.keyboard('{Enter}');
+  expect(screen.getByText(/quota snapshot changed/i)).toBeTruthy();
+  expect(document.activeElement).toBe(confirm);
+  expect(sessionStorage.length).toBe(0);
+  expect(reads).toBe(2);
 });

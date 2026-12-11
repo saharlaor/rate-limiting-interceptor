@@ -569,3 +569,46 @@ the activity table, including all events. Revert to the stage 1 app
 before running that rollback through `DataSource.undoLastMigration()`
 with the migration role and `databaseOptions()`. The rollback preserves
 admin audit rows.
+
+### Live admin dashboard
+
+The same-origin `/socket.io` WebSocket upgrade requires the exact configured
+`SESSION_ORIGIN`. The app checks the opaque session cookie, the current admin
+role, and the expected actor from the dashboard. The optional account ID in the
+Socket.IO handshake selects one account's stream. The dashboard opens a new
+connection when that selection changes. The socket has no mutation handlers.
+
+Per API process, up to 16 transports may wait for Socket.IO CONNECT and
+authorization, separate from the 64 admitted admin connections. The upgrade
+checks origin before opening the transport. Cookie, role and actor checks run
+once at CONNECT so browsers receive the explicit session-denial message.
+Transports that fail to join within three seconds close. When the waiting pool
+fills, new upgrades are refused and can retry while admitted streams continue.
+
+The same two concurrent lookup permits cover CONNECT and lease renewals on the
+shared PostgreSQL pool, which defaults to ten connections. The two-second
+response deadline leaves each permit held until the underlying work settles.
+Renewals start at a random point 1.5–3 seconds into a five-second lease, with
+jittered 150–350 ms retries for temporary failures within the lease. Delivery
+stops at lease or session expiry. Sustained DB contention can interrupt live
+delivery. A temporary failure uses transport fallback, while confirmed session
+denial requires a session refresh. Local sign-out immediately fences the exact
+session, or all sessions for the actor on sign-out everywhere. Other processes
+detect revocation at renewal.
+
+`rate:update` without a payload tells authorized dashboards to refresh their
+REST reads. Selected connections also receive `rate:update` for admitted or
+bypassed decisions and `rate:limit_exceeded` for actual limiter-generated
+`429` decisions. Decision payloads carry only the outcome and UTC time. A
+confirmed applied admin operation and a completed activity insert each
+schedule a refresh hint. An immediate decision can arrive before activity
+persists, so the live decision list is separate from recorded history.
+
+Notifications use a bounded in-process batch and skip slow connections.
+Delivery is best effort with no replay, and events can be missed even on a
+connected socket. After an established transport drops, the dashboard hides
+protected data until a fresh actor-bound REST snapshot succeeds, even if the
+transport remains down. This
+live stream covers one API replica. HTTP quota enforcement continues to use
+shared Redis across replicas. For a repeatable demo using ordinary
+`GET /api/limited` requests, see [Stage 3 in the root README](../README.md#stage-3-live-dashboard-demo).

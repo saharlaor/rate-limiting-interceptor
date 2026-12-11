@@ -17,6 +17,8 @@ import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import request from 'supertest';
+import { io } from 'socket.io-client';
+import { AdminLiveModule } from '../src/live/admin-live.module.js';
 import type { App } from 'supertest/types.js';
 import { onTestFinished } from 'vitest';
 import { Account } from '../src/identity/account.entity.js';
@@ -56,6 +58,7 @@ describe('Identity HTTP', () => {
   const findAccounts = vi.fn();
   const snapshot = vi.fn();
   const activity = {
+    insert: vi.fn().mockResolvedValue(undefined),
     latest: vi.fn().mockResolvedValue(new Map()),
     history: vi.fn(),
     lastReset: vi.fn(),
@@ -73,7 +76,12 @@ describe('Identity HTTP', () => {
     const passwordHash = await hasher.hash(password);
     const accounts = [user, admin, otherAdmin];
     const module = await Test.createTestingModule({
-      imports: [IdentityModule, RateLimitModule, AdminOperationsModule],
+      imports: [
+        IdentityModule,
+        RateLimitModule,
+        AdminOperationsModule,
+        AdminLiveModule,
+      ],
     })
       .overrideProvider(QUOTA_STORE)
       .useValue({
@@ -134,6 +142,90 @@ describe('Identity HTTP', () => {
       .set('Origin', origin)
       .send({ email, password });
   }
+
+  it('streams actual quota decisions to the selected account and disconnects on sign-out', async () => {
+    await app.listen(0, '127.0.0.1');
+    const url = await app.getUrl();
+    const adminCookie = (await signIn(admin.email).expect(200))
+      .get('Set-Cookie')![0]
+      .split(';')[0];
+    const userCookie = (await signIn(user.email).expect(200))
+      .get('Set-Cookie')![0]
+      .split(';')[0];
+    function connect(cookie: string, actorId: string, requestOrigin = origin) {
+      const socket = io(url, {
+        transports: ['websocket'],
+        reconnection: false,
+        timeout: 1000,
+        extraHeaders: { Origin: requestOrigin, Cookie: cookie },
+        auth: { actorId, accountId: user.id },
+      });
+      onTestFinished(() => {
+        socket.disconnect();
+      });
+      return socket;
+    }
+
+    for (const [cookie, actor, requestOrigin] of [
+      [userCookie, user.id, origin],
+      [adminCookie, otherAdmin.id, origin],
+      [adminCookie, admin.id, 'http://other.example.test'],
+    ]) {
+      await new Promise<void>((resolve, reject) => {
+        connect(cookie, actor, requestOrigin)
+          .once('connect_error', (error) => {
+            if (
+              requestOrigin === origin &&
+              error.message !== 'admin session denied'
+            ) {
+              reject(error);
+              return;
+            }
+            resolve();
+          })
+          .once('connect', () =>
+            reject(new Error('Unexpected authorized socket')),
+          );
+      });
+    }
+
+    const socket = connect(adminCookie, admin.id);
+    await new Promise<void>((resolve, reject) => {
+      socket.once('connect', () => resolve()).once('connect_error', reject);
+    });
+    const received = vi.fn();
+    socket.on('rate:update', received);
+    const rejected = vi.fn();
+    socket.on('rate:limit_exceeded', rejected);
+    admit.mockResolvedValueOnce({ admitted: true, remaining: 0 });
+    await request(url).get('/limited').set('Cookie', userCookie).expect(200);
+    await vi.waitFor(() =>
+      expect(received).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'admitted' }),
+      ),
+    );
+    expect(rejected).not.toHaveBeenCalled();
+    admit.mockResolvedValueOnce({
+      admitted: false,
+      retryAfter: 60,
+      retryAt: Date.now() + 60_000,
+    });
+    await request(url).get('/limited').set('Cookie', userCookie).expect(429);
+    await vi.waitFor(() =>
+      expect(rejected).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'rejected' }),
+      ),
+    );
+    const disconnected = new Promise<string>((resolve) =>
+      socket.once('disconnect', resolve),
+    );
+    await request(url)
+      .post('/auth/sign-out')
+      .set('Origin', origin)
+      .set('Cookie', adminCookie)
+      .expect(204);
+    expect(await disconnected).toBe('io server disconnect');
+  });
 
   it('validates sign-in and rejects anonymous access', async () => {
     await request(app.getHttpServer()).get('/auth/me').expect(401);

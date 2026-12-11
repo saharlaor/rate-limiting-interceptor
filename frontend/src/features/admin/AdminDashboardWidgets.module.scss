@@ -8,3 +8,11 @@
   min-width: 0;
   padding: 0;
 }
+
+.statusBadge {
+  color: var(--mantine-color-text);
+}
+
+.accountActions {
+  min-width: 10rem;
+}

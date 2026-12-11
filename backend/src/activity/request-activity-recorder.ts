@@ -1,5 +1,9 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type { QuotaDecision } from '../rate-limit/quota-store.js';
+import {
+  quotaOutcome,
+  QuotaNotifications,
+} from '../live/quota-notifications.js';
 import { RequestActivityStore } from './request-activity.store.js';
 
 const METHODS = new Set([
@@ -27,6 +31,7 @@ export class RequestActivityRecorder {
   constructor(
     @Inject(RequestActivityStore)
     private readonly activity: Pick<RequestActivityStore, 'insert'>,
+    @Optional() private readonly notifications?: QuotaNotifications,
   ) {}
 
   record(
@@ -64,14 +69,11 @@ export class RequestActivityRecorder {
       await this.activity.insert({
         accountId,
         occurredAt: new Date(decidedAt),
-        outcome: decision.admitted
-          ? decision.bypassed
-            ? 'bypassed'
-            : 'admitted'
-          : 'rejected',
+        outcome: quotaOutcome(decision),
         method: METHODS.has(method) ? method : 'OTHER',
         routeTemplate,
       });
+      this.notifications?.publish();
     } catch {
       this.warn('failure');
     } finally {

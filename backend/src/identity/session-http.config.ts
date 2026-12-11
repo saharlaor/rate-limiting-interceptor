@@ -10,11 +10,13 @@ import type { Request } from 'express';
 export class SessionHttpConfig {
   readonly origin: string | undefined;
   readonly secure: boolean;
+  readonly cookieName: string;
 
   constructor() {
     const origin = process.env.SESSION_ORIGIN;
     const allowHttp = process.env.SESSION_ALLOW_HTTP === 'true';
     this.secure = !allowHttp;
+    this.cookieName = this.secure ? '__Host-sid' : 'sid';
     if (origin !== undefined) {
       const url = URL.parse(origin);
       if (

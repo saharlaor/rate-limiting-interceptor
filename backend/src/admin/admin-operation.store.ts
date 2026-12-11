@@ -1,5 +1,6 @@
 import type { PolicyIntent, PolicyWrite } from '../rate-limit/quota-policy.js';
-import { Injectable } from '@nestjs/common';
+import { QuotaNotifications } from '../live/quota-notifications.js';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 
@@ -94,7 +95,10 @@ function decode(row: AdminOperation): AdminOperation {
 
 @Injectable()
 export class AdminOperationStore {
-  constructor(@InjectDataSource() private readonly database: DataSource) {}
+  constructor(
+    @InjectDataSource() private readonly database: DataSource,
+    @Optional() private readonly notifications?: QuotaNotifications,
+  ) {}
 
   async find(
     operationId: string,
@@ -195,6 +199,7 @@ export class AdminOperationStore {
     if (recorded?.outcome !== outcome) {
       throw new Error('Admin operation outcome was not confirmed');
     }
+    if (row && outcome === 'applied') this.notifications?.publish();
     return recorded;
   }
 }

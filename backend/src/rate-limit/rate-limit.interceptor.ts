@@ -3,6 +3,7 @@ import {
   HttpStatus,
   Inject,
   Injectable,
+  Optional,
   ServiceUnavailableException,
   UnauthorizedException,
   type CallHandler,
@@ -19,6 +20,10 @@ import {
   type QuotaStore,
   type QuotaDecision,
 } from './quota-store.js';
+import {
+  quotaOutcome,
+  QuotaNotifications,
+} from '../live/quota-notifications.js';
 import { RateLimitExempt } from './rate-limit-exempt.decorator.js';
 
 @Injectable()
@@ -28,6 +33,7 @@ export class RateLimitInterceptor implements NestInterceptor {
     @Inject(QUOTA_STORE) private readonly store: QuotaStore,
     @Inject(RequestActivityRecorder)
     private readonly activity: Pick<RequestActivityRecorder, 'record'>,
+    @Optional() private readonly notifications?: QuotaNotifications,
   ) {}
 
   async intercept(context: ExecutionContext, next: CallHandler) {
@@ -69,6 +75,11 @@ export class RateLimitInterceptor implements NestInterceptor {
         template,
       );
     }
+
+    this.notifications?.publish(user.id, {
+      outcome: quotaOutcome(decision),
+      occurredAt: new Date(decision.decidedAt ?? Date.now()).toISOString(),
+    });
 
     const response = http.getResponse<Response>();
     if (!decision.admitted) {

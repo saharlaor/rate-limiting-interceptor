@@ -7,6 +7,7 @@ import { databaseOptions } from './database/database.options.js';
 import { IdentityReadinessService } from './database/identity-readiness.service.js';
 import { ReadinessController } from './database/readiness.controller.js';
 import { IdentityModule } from './identity/identity.module.js';
+import { AdminLiveModule } from './live/admin-live.module.js';
 import { RateLimitModule } from './rate-limit/rate-limit.module.js';
 
 @Module({
@@ -21,6 +22,7 @@ import { RateLimitModule } from './rate-limit/rate-limit.module.js';
     IdentityModule,
     RateLimitModule,
     AdminOperationsModule,
+    AdminLiveModule,
   ],
   controllers: [AppController, ReadinessController],
   providers: [AppService, IdentityReadinessService],

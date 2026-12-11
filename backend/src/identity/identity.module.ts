@@ -24,6 +24,7 @@ class SessionHttpModule {}
       inject: [SessionHttpConfig],
       useFactory: (config: SessionHttpConfig) => ({
         session: {
+          cookieName: config.cookieName,
           absoluteTtl: '1d',
           idleTtl: 0,
           trustedOrigins: config.origin ? [config.origin] : [],
@@ -36,7 +37,7 @@ class SessionHttpModule {}
     TypeOrmModule.forFeature([Account, Session]),
   ],
   controllers: [IdentityController],
-  exports: [SessionHttpModule, AdminPolicy],
+  exports: [SessionHttpModule, AdminPolicy, SessionAuth],
   providers: [
     IdentityService,
     SessionAuth,

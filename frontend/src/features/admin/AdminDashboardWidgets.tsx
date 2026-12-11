@@ -1,3 +1,4 @@
+import type { useQuotaLive } from './useQuotaLive';
 import {
   Alert,
   Button,
@@ -275,10 +276,16 @@ export function QuotaAnalytics(scope: DashboardScope) {
 
 interface DetailsProps extends DashboardScope {
   accountId: string;
+  live: ReturnType<typeof useQuotaLive>;
   onClose: () => void;
 }
 
-export function AccountDetails({ accountId, onClose, ...scope }: DetailsProps) {
+export function AccountDetails({
+  accountId,
+  onClose,
+  live,
+  ...scope
+}: DetailsProps) {
   const [range, setRange] = useState<ActivityRange>('hour');
   const [cursors, setCursors] = useState<(string | null)[]>([null]);
   const cursor = cursors[cursors.length - 1];
@@ -327,6 +334,38 @@ export function AccountDetails({ accountId, onClose, ...scope }: DetailsProps) {
             )}
           </Stack>
         )}
+        <Stack gap="xs">
+          <Title order={3} size="h5">
+            Live quota decisions
+          </Title>
+          <Text size="sm" component="output">
+            {live.status}
+          </Text>
+          {live.gap && (
+            <Text size="sm">
+              There may be a gap in live events after a disconnect.
+            </Text>
+          )}
+          {live.events.length === 0 ? (
+            <Text size="sm">No live decisions received.</Text>
+          ) : (
+            <List size="sm">
+              {live.events.map(({ sequence, outcome, occurredAt }) => (
+                <List.Item key={sequence}>
+                  {activityTime(occurredAt)} ·{' '}
+                  {outcome === 'rejected'
+                    ? 'Limiter 429'
+                    : outcome === 'admitted'
+                      ? 'Admitted'
+                      : 'Bypassed'}
+                </List.Item>
+              ))}
+            </List>
+          )}
+        </Stack>
+        <Title order={3} size="h5">
+          Recorded activity
+        </Title>
         <NativeSelect
           label="Activity range"
           data={activityRanges}
