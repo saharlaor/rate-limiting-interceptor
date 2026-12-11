@@ -215,8 +215,7 @@ accounts, accepts a `limit` from 1 to 50, and accepts the previous page's
 `nextCursor` as `after`. Each page is one Redis quota snapshot with one UTC
 window end. After known Redis loss, use the
 [offline policy restore procedure](backend/README.md#offline-policy-restore-after-known-redis-loss)
-while the API is out of service. Request history, analytics, and live
-notifications are future work.
+while the API is out of service.
 
 ### Stage 2 dashboard demo
 
@@ -231,6 +230,28 @@ confirmed manual reset. Use **Show analytics** to view total registered
 accounts, near-limit percentage, recorded UTC-day 429s, and current-hour
 top users. After a manual reset, refreshed charged usage can fall while
 the recorded activity and ranking still include earlier decisions.
-The dashboard reads over REST. Activity can have gaps and the cards
+REST is authoritative for current quota. Activity can have gaps and the cards
 show unavailable when the documented reporting caps are exceeded.
 See [dashboard contract and activity retention](backend/README.md#quota-activity-and-dashboard-reads).
+
+### Stage 3 live dashboard demo
+
+1. Sign in as a demo admin. In **Account quotas**, find a disposable demo user
+   by ID and open **View activity**. Wait for **Live**.
+2. Sign in as that demo user in a separate browser profile, or use a normal
+   window for the admin and a private window for the user. On the regular
+   signed-in screen, click **Send test request** a few times and observe the
+   live decisions, remaining quota, and recorded activity in the admin view.
+3. To see a limiter rejection, use a disposable user with no active bonus or
+   pause. In the admin view, choose **Adjust limit** to set that user's base
+   limit to 1, then choose **Reset usage**. On the user's signed-in screen,
+   click **Send test request** twice within the same UTC quota window. The
+   first request is admitted and the second returns a limiter `429`. Restore
+   the original demo policy afterward.
+4. After an established live connection drops, the dashboard hides quota data
+   until a fresh REST read succeeds. The table can recover while live updates
+   are still down. If the REST read fails, use **Refresh quotas**.
+
+Live delivery is best effort on one API replica, with no replay. The live
+decision list and recorded history can each have gaps. REST snapshots are
+authoritative for current quota. See the [backend live delivery contract](backend/README.md#live-admin-dashboard).

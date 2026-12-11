@@ -238,6 +238,35 @@ describe('Identity HTTP', () => {
     await signIn('missing@example.test').expect(401);
   });
 
+  it('checks the expected regular user before admitting limited requests', async () => {
+    const userSession = await signIn(user.email).expect(200, user);
+    const adminSession = await signIn(admin.email).expect(200, admin);
+    const userCookie = userSession.get('Set-Cookie')?.[0]?.split(';')[0] ?? '';
+    const adminCookie =
+      adminSession.get('Set-Cookie')?.[0]?.split(';')[0] ?? '';
+    const server = request(app.getHttpServer());
+
+    await server
+      .get('/limited')
+      .set('Cookie', userCookie)
+      .set('X-Expected-User-Id', admin.id)
+      .expect(403);
+    await server
+      .get('/limited')
+      .set('Cookie', adminCookie)
+      .set('X-Expected-User-Id', admin.id)
+      .expect(403);
+    expect(admit).not.toHaveBeenCalled();
+
+    await server
+      .get('/limited')
+      .set('Cookie', userCookie)
+      .set('X-Expected-User-Id', user.id)
+      .expect(200, { userId: user.id })
+      .expect('x-count', '99');
+    expect(admit).toHaveBeenCalledExactlyOnceWith(user.id);
+  });
+
   it('issues an HttpOnly cookie, returns account identity, and revokes on sign-out', async () => {
     const response = await signIn(user.email).expect(200, user);
     const [cookie] = response.get('Set-Cookie') ?? [];

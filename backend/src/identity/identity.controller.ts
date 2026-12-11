@@ -4,15 +4,19 @@ import { Can, Policy } from '@nestjs/authorization';
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Header,
   HttpCode,
+  Injectable,
   Post,
   Res,
   ServiceUnavailableException,
   UseGuards,
+  type CanActivate,
+  type ExecutionContext,
 } from '@nestjs/common';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 import { z } from 'zod';
 import type { AccountIdentity } from './account.entity.js';
 import { IdentityService } from './identity.service.js';
@@ -22,6 +26,23 @@ const credentials = z.object({
   email: z.string().trim().max(254).pipe(z.email()),
   password: z.string().min(1).max(1024),
 });
+
+@Injectable()
+class ExpectedUserGuard implements CanActivate {
+  canActivate(context: ExecutionContext): boolean {
+    const { headers, user } = context
+      .switchToHttp()
+      .getRequest<Request & { user?: AccountIdentity }>();
+    const expectedUserId = headers['x-expected-user-id'];
+    if (
+      expectedUserId !== undefined &&
+      (user?.role !== 'user' || expectedUserId !== user.id)
+    ) {
+      throw new ForbiddenException('Expected user does not match the session');
+    }
+    return true;
+  }
+}
 
 @Policy()
 export class AdminPolicy {
@@ -86,6 +107,7 @@ export class IdentityController {
 
   @Can.Anyone()
   // Demo entry point for the shared account quota.
+  @UseGuards(ExpectedUserGuard)
   @Get('limited')
   @Header('Cache-Control', 'no-store')
   limited(@CurrentUser() account: AccountIdentity) {

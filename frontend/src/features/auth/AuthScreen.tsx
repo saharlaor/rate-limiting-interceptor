@@ -1,6 +1,6 @@
 import { Alert, Button, Stack, Text, TextInput, Title } from '@mantine/core';
 import type { ButtonProps } from '@mantine/core';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { AdminQuota } from '../admin/AdminQuota';
 import { AuthError, getSession, signIn, signOut } from './auth-api';
@@ -29,9 +29,154 @@ function signInMessage(error: unknown): string {
   return 'Unable to sign in right now. Try again.';
 }
 
+const unknownResult =
+  'The request outcome is unknown. Sending another request may use quota.';
+
+function readNonnegativeInteger(value: string | null): number | undefined {
+  if (value === null || !/^\d+$/.test(value)) return;
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : undefined;
+}
+
+async function readTestResult(response: Response, accountId: string) {
+  if (response.status === 401 || response.status === 403) {
+    return {
+      message: 'Your session may have expired. Refresh your session.',
+      refresh: true,
+    };
+  }
+  if (response.status === 429) {
+    const seconds = readNonnegativeInteger(response.headers.get('Retry-After'));
+    return {
+      message:
+        seconds === undefined
+          ? 'Hourly request quota exhausted. Retry time is unavailable.'
+          : `Hourly request quota exhausted. The server advised waiting ${seconds} ${seconds === 1 ? 'second' : 'seconds'} before retrying.`,
+    };
+  }
+  if (response.status === 503) {
+    return { message: 'Request quota is temporarily unavailable.' };
+  }
+  if (response.status !== 200) return { message: unknownResult };
+
+  const body: unknown = await response.json().catch(() => null);
+  if (
+    !body ||
+    typeof body !== 'object' ||
+    !('userId' in body) ||
+    body.userId !== accountId
+  ) {
+    return {
+      message:
+        'Unable to verify the account for this request. Refresh your session.',
+      refresh: true,
+    };
+  }
+
+  const status = response.headers.get('x-rate-limit-status');
+  if (status === 'paused') {
+    return { message: 'Rate limiting is paused. No usage was charged.' };
+  }
+  const remaining = readNonnegativeInteger(response.headers.get('x-count'));
+  return {
+    message:
+      status === null && remaining !== undefined
+        ? `Requests remaining: ${remaining}.`
+        : 'Request succeeded. Remaining quota is unavailable.',
+  };
+}
+
+function TestRequest({
+  accountId,
+  needsRefresh,
+  onRequireRefresh,
+  onRefreshSession,
+}: {
+  accountId: string;
+  needsRefresh: boolean;
+  onRequireRefresh: () => void;
+  onRefreshSession: () => void;
+}) {
+  const [waiting, setWaiting] = useState(false);
+  const [result, setResult] =
+    useState<Awaited<ReturnType<typeof readTestResult>>>();
+  const pending = useRef<AbortController | null>(null);
+
+  useLayoutEffect(() => () => pending.current?.abort(), []);
+
+  async function send() {
+    if (pending.current || needsRefresh) return;
+
+    const controller = new AbortController();
+    pending.current = controller;
+    setWaiting(true);
+    setResult(undefined);
+    const deadline = setTimeout(() => {
+      controller.abort();
+      setResult({ message: `The request timed out. ${unknownResult}` });
+      pending.current = null;
+      setWaiting(false);
+    }, 10_000);
+    controller.signal.addEventListener('abort', () => clearTimeout(deadline), {
+      once: true,
+    });
+    try {
+      const response = await fetch('/api/limited', {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+        headers: { 'X-Expected-User-Id': accountId },
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      const nextResult = await readTestResult(response, accountId);
+      if (!controller.signal.aborted) {
+        if (nextResult.refresh) onRequireRefresh();
+        setResult(nextResult);
+      }
+    } catch {
+      if (!controller.signal.aborted) setResult({ message: unknownResult });
+    } finally {
+      clearTimeout(deadline);
+      if (!controller.signal.aborted) {
+        pending.current = null;
+        setWaiting(false);
+      }
+    }
+  }
+
+  return (
+    <Stack gap="xs">
+      <Button
+        className={styles.button}
+        vars={buttonVars}
+        loading={waiting}
+        disabled={needsRefresh}
+        onClick={send}
+      >
+        Send test request
+      </Button>
+      <Text component="output" size="sm">
+        {waiting ? 'Sending test request…' : result?.message}
+      </Text>
+      {needsRefresh && (
+        <Button
+          className={styles.button}
+          vars={buttonVars}
+          onClick={onRefreshSession}
+        >
+          Refresh session
+        </Button>
+      )}
+    </Stack>
+  );
+}
+
 export function AuthScreen() {
   const [session, setSession] = useState<Session>({ status: 'checking' });
   const [checkAttempt, setCheckAttempt] = useState(0);
+  const [testRequestNeedsRefresh, setTestRequestNeedsRefresh] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const pendingWrite = useRef(false);
@@ -42,6 +187,7 @@ export function AuthScreen() {
     void getSession(controller.signal).then(
       (account) => {
         if (controller.signal.aborted) return;
+        setTestRequestNeedsRefresh(false);
         setSession(
           account ? { status: 'signed-in', account } : { status: 'signed-out' },
         );
@@ -70,6 +216,7 @@ export function AuthScreen() {
         email: String(fields.get('email') ?? ''),
         password: String(fields.get('password') ?? ''),
       });
+      setTestRequestNeedsRefresh(false);
       setSession({ status: 'signed-in', account });
     } catch (failure) {
       setError(signInMessage(failure));
@@ -83,6 +230,7 @@ export function AuthScreen() {
     if (pendingWrite.current) return;
 
     pendingWrite.current = true;
+    setTestRequestNeedsRefresh(true);
     setBusy(true);
     setError('');
     try {
@@ -98,6 +246,12 @@ export function AuthScreen() {
 
   const signedIn = session.status === 'signed-in';
   const admin = signedIn && session.account.role === 'admin';
+
+  function refreshSession() {
+    setError('');
+    setSession({ status: 'checking' });
+    setCheckAttempt((attempt) => attempt + 1);
+  }
 
   return (
     <main className={styles.page}>
@@ -123,10 +277,7 @@ export function AuthScreen() {
             <Button
               className={styles.button}
               vars={buttonVars}
-              onClick={() => {
-                setSession({ status: 'checking' });
-                setCheckAttempt((attempt) => attempt + 1);
-              }}
+              onClick={refreshSession}
             >
               Retry session check
             </Button>
@@ -196,10 +347,16 @@ export function AuthScreen() {
               <AdminQuota
                 key={session.account.id}
                 actorId={session.account.id}
-                onRefreshSession={() => {
-                  setSession({ status: 'checking' });
-                  setCheckAttempt((attempt) => attempt + 1);
-                }}
+                onRefreshSession={refreshSession}
+              />
+            )}
+            {session.account.role === 'user' && !busy && (
+              <TestRequest
+                key={session.account.id}
+                accountId={session.account.id}
+                needsRefresh={testRequestNeedsRefresh}
+                onRequireRefresh={() => setTestRequestNeedsRefresh(true)}
+                onRefreshSession={refreshSession}
               />
             )}
           </>

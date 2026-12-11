@@ -197,3 +197,150 @@ it('keeps sign-out available when the result is uncertain and exits on retry', a
     expect.objectContaining({ method: 'POST' }),
   );
 });
+
+it('keeps the test request action off the admin screen', async () => {
+  fetchMock.mockResolvedValueOnce(Response.json({ ...account, role: 'admin' }));
+  render(<App />);
+
+  await screen.findByRole('heading', { name: 'Quota administration' });
+  expect(
+    screen.queryByRole('button', { name: 'Send test request' }),
+  ).toBeNull();
+});
+
+it('sends one current-session GET per click and reports the limiter result', async () => {
+  fetchMock
+    .mockResolvedValueOnce(Response.json(account))
+    .mockResolvedValueOnce(
+      Response.json({ userId: account.id }, { headers: { 'x-count': '0' } }),
+    )
+    .mockResolvedValueOnce(
+      Response.json(
+        { userId: account.id },
+        { headers: { 'x-count': '0', 'x-rate-limit-status': 'paused' } },
+      ),
+    )
+    .mockResolvedValueOnce(
+      Response.json(
+        { retryAt: '2026-12-09T15:30:00.000Z', message: 'private detail' },
+        { status: 429, headers: { 'Retry-After': '30' } },
+      ),
+    );
+  const user = userEvent.setup();
+  render(<App />);
+
+  const button = await screen.findByRole('button', {
+    name: 'Send test request',
+  });
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  await user.click(button);
+  expect(await screen.findByText('Requests remaining: 0.')).toBeTruthy();
+  expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/limited', {
+    method: 'GET',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    redirect: 'error',
+    headers: { 'X-Expected-User-Id': account.id },
+    signal: expect.any(AbortSignal),
+  });
+
+  await user.click(button);
+  expect(await screen.findByText(/No usage was charged/)).toBeTruthy();
+  expect(screen.queryByText('Requests remaining: 0.')).toBeNull();
+
+  await user.click(button);
+  expect(
+    await screen.findByText(/Hourly request quota exhausted.*30 seconds/),
+  ).toBeTruthy();
+  expect(screen.queryByText(/private detail/)).toBeNull();
+  expect(fetchMock).toHaveBeenCalledTimes(4);
+});
+
+it.each([200, 403])(
+  'requires explicit session verification after a %i account mismatch and uncertain sign-out',
+  async (status) => {
+    fetchMock
+      .mockResolvedValueOnce(Response.json(account))
+      .mockResolvedValueOnce(
+        Response.json(
+          { userId: 'other' },
+          { status, headers: { 'x-count': '99', 'Retry-After': '99' } },
+        ),
+      )
+      .mockRejectedValueOnce(new TypeError('Connection lost'))
+      .mockResolvedValueOnce(Response.json(account));
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Send test request' }),
+    );
+    expect(await screen.findByText(/Refresh your session/)).toBeTruthy();
+    expect(screen.queryByText(/99/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      'Unable to confirm sign-out. Try signing out again.',
+    );
+    const blocked = screen.getByRole<HTMLButtonElement>('button', {
+      name: 'Send test request',
+    });
+    expect(blocked.disabled).toBe(true);
+    await user.click(blocked);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await user.click(screen.getByRole('button', { name: 'Refresh session' }));
+    expect(
+      (
+        await screen.findByRole<HTMLButtonElement>('button', {
+          name: 'Send test request',
+        })
+      ).disabled,
+    ).toBe(false);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/auth/me',
+      expect.anything(),
+    );
+  },
+);
+
+it('blocks another click while waiting and aborts when sign-out begins', async () => {
+  let finishRequest!: (response: Response) => void;
+  let finishSignOut!: (response: Response) => void;
+  fetchMock
+    .mockResolvedValueOnce(Response.json(account))
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishRequest = resolve;
+      }),
+    )
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishSignOut = resolve;
+      }),
+    );
+  const user = userEvent.setup();
+  render(<App />);
+
+  const button = await screen.findByRole<HTMLButtonElement>('button', {
+    name: 'Send test request',
+  });
+  await user.click(button);
+  expect(button.disabled).toBe(true);
+  await user.click(button);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+
+  await user.click(screen.getByRole('button', { name: 'Sign out' }));
+  expect(fetchMock.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+  finishRequest(
+    Response.json({ userId: account.id }, { headers: { 'x-count': '98' } }),
+  );
+  finishSignOut(new Response(null, { status: 503 }));
+  await screen.findByRole('alert');
+  expect(
+    screen.getByRole<HTMLButtonElement>('button', { name: 'Send test request' })
+      .disabled,
+  ).toBe(true);
+  expect(screen.queryByText(/98/)).toBeNull();
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+});
